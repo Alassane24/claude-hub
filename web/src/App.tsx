@@ -10,12 +10,23 @@ export function App() {
   const [input, setInput] = useState("");
   const wsRef = useRef<WebSocket | null>(null);
 
+  // Close a socket we are intentionally replacing/tearing down. Detaching
+  // onclose first is critical: the live reconnect handler below reschedules
+  // connect() on *any* close, so without this an intentional close would seed
+  // a perpetual close → connect → close loop (e.g. StrictMode's double-effect
+  // in dev, or a double-submitted token gate in prod).
+  function closeSocket(ws: WebSocket | null): void {
+    if (!ws) return;
+    ws.onclose = null;
+    ws.close();
+  }
+
   async function connect(): Promise<void> {
     try {
       const data = await fetchSessions();
       setSessions(data.sessions);
       setAuthed(true);
-      wsRef.current?.close();
+      closeSocket(wsRef.current);
       const ws = openSocket(setSessions);
       ws.onclose = () => setTimeout(() => { if (getToken()) void connect(); }, 3000);
       wsRef.current = ws;
@@ -39,7 +50,9 @@ export function App() {
   useEffect(() => {
     if (getToken()) void connect();
     else setAuthed(false);
-    return () => wsRef.current?.close();
+    // Detach onclose before closing so unmount/StrictMode-remount actually
+    // disconnects instead of rescheduling connect() via the reconnect handler.
+    return () => closeSocket(wsRef.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
