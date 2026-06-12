@@ -21,15 +21,30 @@ startWatchers(index, cfg.storeRoot, cfg.projectsRoot);
 const webDist = path.join(projectRoot, "web", "dist");
 const { app, attachWs } = createServer(index, { token: cfg.token, webDist });
 
+/**
+ * One server instance per host — created once, reused across bind retries.
+ * attachWs() is called exactly once per host (when the server is first created)
+ * so we never accumulate leaked server+wss+onUpdate-listener triples.
+ */
+const servers = new Map<string, http.Server>();
 const bound = new Set<string>();
+
 function listenOn(host: string): void {
   if (bound.has(host)) return;
-  const server = http.createServer(app);
-  attachWs(server);
-  server.on("error", (err) => {
-    bound.delete(host);
-    console.error(`[hub] bind failed on ${host}:`, (err as Error).message);
-  });
+
+  // Create the server for this host only once; reuse it on every retry.
+  let server = servers.get(host);
+  if (!server) {
+    server = http.createServer(app);
+    // attachWs registers exactly one onUpdate listener — do it here, once.
+    attachWs(server);
+    server.on("error", (err) => {
+      bound.delete(host);
+      console.error(`[hub] bind failed on ${host}:`, (err as Error).message);
+    });
+    servers.set(host, server);
+  }
+
   server.listen(cfg.port, host, () => {
     bound.add(host);
     console.log(`[hub] listening on http://${host}:${cfg.port}`);
