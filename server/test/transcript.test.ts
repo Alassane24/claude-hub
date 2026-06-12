@@ -73,4 +73,15 @@ describe("transcript parser", () => {
     // queue-operation timestamp counted as activity even though line is skipped
     expect(s.lastTimestamp).toBe(Date.parse("2026-06-12T11:00:00Z"));
   });
+
+  it("skips JSON primitives (null, true, 42) without crashing", () => {
+    let s = emptyParseState();
+    const good = assistant({ input: 3, output: 3 }, "2026-06-12T10:00:00Z");
+    // null, a boolean, and a number are all valid JSON but not objects — must be silently skipped
+    expect(() => {
+      s = feed(s, "null\ntrue\n42\n" + good + "\n");
+    }).not.toThrow();
+    expect(s.turns).toBe(1);
+    expect(s.tokens.input).toBe(3);
+  });
 });

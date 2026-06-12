@@ -47,6 +47,7 @@ export function feed(state: ParseState, chunk: string): ParseState {
     } catch {
       continue; // malformed line — skip, never crash
     }
+    if (typeof ev !== "object" || ev === null) continue; // skip JSON primitives (null, true, 42)
     const ts = typeof ev.timestamp === "string" ? Date.parse(ev.timestamp) : NaN;
     if (!Number.isNaN(ts) && ts > s.lastTimestamp) s.lastTimestamp = ts;
 
