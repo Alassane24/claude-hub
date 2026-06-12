@@ -34,13 +34,25 @@ export function createServer(index: SessionIndex, cfg: ServerConfig) {
     const wss = new WebSocketServer({ noServer: true });
 
     server.on("upgrade", (req, socket, head) => {
+      // The raw net.Socket has no 'error' listener between 'upgrade' and
+      // handshake completion (and during the 401 write below). A client reset
+      // (ECONNRESET) in that window would otherwise be an uncaught exception
+      // that crashes the hub. Attach a log-and-continue handler now; ws takes
+      // over the socket's error handling once handleUpgrade completes.
+      const onSocketError = (err: Error) =>
+        console.error("[hub] ws upgrade socket error:", err.message);
+      socket.on("error", onSocketError);
+
       const url = new URL(req.url ?? "/", "http://localhost");
       if (url.pathname !== "/ws" || !checkToken(url.searchParams.get("token") ?? undefined, cfg.token)) {
         socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
         socket.destroy();
         return;
       }
-      wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        socket.removeListener("error", onSocketError);
+        wss.emit("connection", ws, req);
+      });
     });
 
     const snapshot = () =>

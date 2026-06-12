@@ -56,4 +56,35 @@ describe("api", () => {
     good.close();
     await new Promise<void>((r) => httpServer.close(() => r()));
   });
+
+  it("websocket: rebroadcasts a snapshot after an index update", async () => {
+    const idx = emptyIndex();
+    const { app, attachWs } = createServer(idx, { token: TOKEN, webDist: null });
+    const httpServer = http.createServer(app);
+    attachWs(httpServer);
+    await new Promise<void>((r) => httpServer.listen(0, "127.0.0.1", r));
+    const port = (httpServer.address() as { port: number }).port;
+
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${TOKEN}`);
+    const frames: Array<{ type: string }> = [];
+    ws.on("message", (d) => frames.push(JSON.parse(d.toString())));
+
+    // Wait for the connect snapshot (frame 1).
+    await new Promise<void>((resolve, reject) => {
+      ws.on("open", () => resolve());
+      ws.on("error", reject);
+    });
+    await new Promise<void>((r) => setTimeout(r, 100));
+    expect(frames).toHaveLength(1);
+    expect(frames[0].type).toBe("sessions");
+
+    // An index update should trigger a coalesced (500 ms) rebroadcast.
+    idx.applyStoreChange();
+    await new Promise<void>((r) => setTimeout(r, 600));
+    expect(frames.length).toBeGreaterThanOrEqual(2);
+    expect(frames[frames.length - 1].type).toBe("sessions");
+
+    ws.close();
+    await new Promise<void>((r) => httpServer.close(() => r()));
+  });
 });
