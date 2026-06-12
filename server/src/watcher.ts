@@ -30,13 +30,15 @@ export function startWatchers(
   const tw = chokidar
     .watch(projectsRoot, { ignoreInitial: true, depth: 2 })
     .on("add", (p) => p.endsWith(".jsonl") && onTranscript(p))
-    .on("change", (p) => p.endsWith(".jsonl") && onTranscript(p));
+    .on("change", (p) => p.endsWith(".jsonl") && onTranscript(p))
+    .on("error", (err) => console.error("[hub] transcript watcher error:", err));
 
   const sw = chokidar
     .watch(storeRoot, { ignoreInitial: true, depth: 3 })
     .on("add", () => onStore("store"))
     .on("change", () => onStore("store"))
-    .on("unlink", () => onStore("store"));
+    .on("unlink", () => onStore("store"))
+    .on("error", (err) => console.error("[hub] store watcher error:", err));
 
   return [tw, sw];
 }
