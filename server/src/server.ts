@@ -1,0 +1,67 @@
+import express, { type Express } from "express";
+import type http from "node:http";
+import { WebSocketServer, WebSocket } from "ws";
+import { authMiddleware, checkToken } from "./auth.js";
+import type { SessionIndex } from "./indexer.js";
+import type { SessionInfo } from "./types.js";
+
+export interface ServerConfig {
+  token: string;
+  /** Absolute path to web/dist, or null when not serving the UI (tests). */
+  webDist: string | null;
+}
+
+function sorted(list: SessionInfo[]): SessionInfo[] {
+  return [...list].sort((a, b) => {
+    if (a.status !== b.status) return a.status === "RUNNING" ? -1 : 1;
+    return b.lastActivityAt - a.lastActivityAt;
+  });
+}
+
+export function createServer(index: SessionIndex, cfg: ServerConfig) {
+  const app: Express = express();
+
+  app.use("/api", authMiddleware(cfg.token));
+  app.get("/api/health", (_req, res) => res.json({ ok: true }));
+  app.get("/api/sessions", (_req, res) =>
+    res.json({ sessions: sorted(index.list()), warnings: index.warnings }),
+  );
+  if (cfg.webDist) {
+    app.use(express.static(cfg.webDist));
+  }
+
+  function attachWs(server: http.Server): void {
+    const wss = new WebSocketServer({ noServer: true });
+
+    server.on("upgrade", (req, socket, head) => {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      if (url.pathname !== "/ws" || !checkToken(url.searchParams.get("token") ?? undefined, cfg.token)) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
+    });
+
+    const snapshot = () =>
+      JSON.stringify({ type: "sessions", sessions: sorted(index.list()), warnings: index.warnings });
+
+    wss.on("connection", (ws: WebSocket) => {
+      ws.send(snapshot());
+    });
+
+    let pending: NodeJS.Timeout | null = null;
+    index.onUpdate(() => {
+      if (pending) return; // coalesce bursts
+      pending = setTimeout(() => {
+        pending = null;
+        const msg = snapshot();
+        for (const client of wss.clients) {
+          if (client.readyState === WebSocket.OPEN) client.send(msg);
+        }
+      }, 500);
+    });
+  }
+
+  return { app, attachWs };
+}
