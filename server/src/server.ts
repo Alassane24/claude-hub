@@ -43,7 +43,18 @@ export function createServer(index: SessionIndex, cfg: ServerConfig) {
         console.error("[hub] ws upgrade socket error:", err.message);
       socket.on("error", onSocketError);
 
-      const url = new URL(req.url ?? "/", "http://localhost");
+      // A malformed request target (e.g. "//[") makes new URL() throw
+      // synchronously. That throw would escape this 'upgrade' listener as an
+      // uncaughtException and crash the hub, so parse defensively and treat a
+      // parse failure as an unauthorized reject.
+      let url: URL;
+      try {
+        url = new URL(req.url ?? "/", "http://localhost");
+      } catch {
+        socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+        socket.destroy();
+        return;
+      }
       if (url.pathname !== "/ws" || !checkToken(url.searchParams.get("token") ?? undefined, cfg.token)) {
         socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
         socket.destroy();

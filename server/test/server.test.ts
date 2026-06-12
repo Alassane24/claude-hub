@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
+import net from "node:net";
 import request from "supertest";
 import WebSocket from "ws";
 import { SessionIndex } from "../src/indexer.js";
@@ -53,6 +54,48 @@ describe("api", () => {
       good.on("error", reject);
     });
     expect(first.type).toBe("sessions");
+    good.close();
+    await new Promise<void>((r) => httpServer.close(() => r()));
+  });
+
+  it("websocket: rejects a malformed request target without crashing", async () => {
+    const idx = emptyIndex();
+    const { app, attachWs } = createServer(idx, { token: TOKEN, webDist: null });
+    const httpServer = http.createServer(app);
+    attachWs(httpServer);
+    await new Promise<void>((r) => httpServer.listen(0, "127.0.0.1", r));
+    const port = (httpServer.address() as { port: number }).port;
+
+    // Send a raw upgrade request whose target ("//[") makes new URL() throw.
+    // Pre-fix this surfaced as an uncaughtException and crashed the process;
+    // the handler must catch the parse failure and reject the socket instead.
+    const result = await new Promise<string>((resolve) => {
+      const raw = net.connect(port, "127.0.0.1", () => {
+        raw.write(
+          "GET //[ HTTP/1.1\r\n" +
+            `Host: 127.0.0.1:${port}\r\n` +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+            "Sec-WebSocket-Version: 13\r\n\r\n",
+        );
+      });
+      let data = "";
+      raw.on("data", (chunk) => (data += chunk.toString()));
+      raw.on("error", () => resolve("error"));
+      raw.on("close", () => resolve(data || "closed"));
+    });
+    // The socket was rejected (closed/destroyed), not upgraded to a websocket.
+    expect(result).not.toContain("101");
+
+    // The server is still alive and serves a fresh websocket on a good token.
+    const good = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${TOKEN}`);
+    const first = await new Promise<{ type: string }>((resolve, reject) => {
+      good.on("message", (d) => resolve(JSON.parse(d.toString())));
+      good.on("error", reject);
+    });
+    expect(first.type).toBe("sessions");
+
     good.close();
     await new Promise<void>((r) => httpServer.close(() => r()));
   });
