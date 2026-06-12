@@ -17,11 +17,22 @@ export function App() {
       setAuthed(true);
       wsRef.current?.close();
       const ws = openSocket(setSessions);
-      ws.onclose = () => setTimeout(() => { if (getToken()) connect(); }, 3000);
+      ws.onclose = () => setTimeout(() => { if (getToken()) void connect(); }, 3000);
       wsRef.current = ws;
-    } catch {
-      clearToken();
-      setAuthed(false);
+    } catch (err) {
+      // Only a real 401 means the token is bad — wipe it and show the gate.
+      // Network drops / server restarts (TypeError, "api error <status>") must
+      // NOT log the user out; keep the token and retry so the reconnect path
+      // and a paused server recover on their own.
+      if (err instanceof Error && err.message === "unauthorized") {
+        clearToken();
+        setAuthed(false);
+        return;
+      }
+      // Transient failure: leave auth state untouched (an already-connected
+      // board stays up; the initial "connecting…" screen stays until the
+      // server answers) and retry shortly. The token is never cleared here.
+      setTimeout(() => { if (getToken()) void connect(); }, 3000);
     }
   }
 

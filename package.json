@@ -7,7 +7,7 @@
     "dev": "tsx watch server/src/index.ts",
     "start": "tsx server/src/index.ts",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && npm --prefix web run typecheck",
     "build:web": "npm --prefix web run build",
     "serve": "npm run build:web && npm start"
   },
