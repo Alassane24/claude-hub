@@ -1,5 +1,6 @@
 // server/test/server.test.ts
 import { describe, it, expect } from "vitest";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +12,7 @@ import { SessionIndex } from "../src/indexer.js";
 import { createServer } from "../src/server.js";
 
 const TOKEN = "t".repeat(48);
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 function emptyIndex(): SessionIndex {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hub-srv-"));
@@ -128,6 +130,58 @@ describe("api", () => {
     expect(frames[frames.length - 1].type).toBe("sessions");
 
     ws.close();
+    await new Promise<void>((r) => httpServer.close(() => r()));
+  });
+
+  it("websocket: survives a protocol error on an established connection", async () => {
+    const idx = emptyIndex();
+    const { app, attachWs } = createServer(idx, { token: TOKEN, webDist: null });
+    const httpServer = http.createServer(app);
+    attachWs(httpServer);
+    await new Promise<void>((r) => httpServer.listen(0, "127.0.0.1", r));
+    const port = (httpServer.address() as { port: number }).port;
+
+    // Complete a real handshake over a raw socket, then send an UNMASKED data
+    // frame. RFC 6455 requires client->server frames to be masked, so ws's
+    // Receiver emits a protocol 'error', which it re-emits on the server-side
+    // WebSocket (receiverOnError). With no 'error' listener on the connection,
+    // Node turns that into an uncaughtException that crashes the hub process.
+    await new Promise<void>((resolve, reject) => {
+      const raw = net.connect(port, "127.0.0.1", () => {
+        const key = crypto.randomBytes(16).toString("base64");
+        raw.write(
+          `GET /ws?token=${TOKEN} HTTP/1.1\r\n` +
+            `Host: 127.0.0.1:${port}\r\n` +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            `Sec-WebSocket-Key: ${key}\r\n` +
+            "Sec-WebSocket-Version: 13\r\n\r\n",
+        );
+      });
+      let buf = Buffer.alloc(0);
+      let handshakeDone = false;
+      raw.on("data", (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (!handshakeDone && buf.includes("\r\n\r\n")) {
+          handshakeDone = true;
+          // Unmasked text frame ("hi"): FIN+text opcode, mask bit clear, len 2.
+          raw.write(Buffer.from([0x81, 0x02, 0x68, 0x69]));
+        }
+      });
+      raw.on("error", () => resolve()); // peer reset is fine; we only care the hub lives
+      raw.on("close", () => resolve());
+      setTimeout(() => reject(new Error("timed out waiting for the bad frame to land")), 2000);
+    });
+
+    // If the hub crashed, this fresh connection never gets its snapshot.
+    const good = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${TOKEN}`);
+    const first = await new Promise<{ type: string }>((resolve, reject) => {
+      good.on("message", (d) => resolve(JSON.parse(d.toString())));
+      good.on("error", reject);
+    });
+    expect(first.type).toBe("sessions");
+
+    good.close();
     await new Promise<void>((r) => httpServer.close(() => r()));
   });
 });

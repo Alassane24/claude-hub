@@ -70,6 +70,13 @@ export function createServer(index: SessionIndex, cfg: ServerConfig) {
       JSON.stringify({ type: "sessions", sessions: sorted(index.list()), warnings: index.warnings });
 
     wss.on("connection", (ws: WebSocket) => {
+      // ws re-emits Receiver protocol errors (invalid/unmasked frame, bad UTF-8,
+      // oversized payload) as 'error' on the established socket. With no listener
+      // Node turns that into an uncaughtException that crashes the hub — the same
+      // crash class the upgrade-window handler already guards. A buggy/flaky
+      // authenticated client (e.g. a phone dropping mid-frame through a mangling
+      // proxy) can trigger it, so log and let ws close the connection.
+      ws.on("error", (err) => console.error("[hub] ws connection error:", err.message));
       ws.send(snapshot());
     });
 
