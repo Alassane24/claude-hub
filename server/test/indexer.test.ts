@@ -104,4 +104,26 @@ describe("SessionIndex", () => {
     expect(s.tokens.input).toBe(107);
     expect(updates).toBe(1);
   });
+
+  it("resets parse state when a transcript is rewritten shorter (no double-counting)", () => {
+    const { storeRoot, projectsRoot, projDir } = fixture();
+    const idx = new SessionIndex({ storeRoot, projectsRoot, now: () => Date.now() });
+    idx.scan();
+
+    // cli-orphan starts at input 10 / output 5 from the fixture.
+    const file = path.join(projDir, "cli-orphan.jsonl");
+    const before = idx.list().find((x) => x.key === "cli-orphan")!;
+    expect(before.tokens.input).toBe(10);
+
+    // Rewrite the file shorter than its previous byte length with brand-new
+    // content. The shrink must reset both offset AND ParseState; if only the
+    // offset reset, the old 10/5 tokens would survive and we'd double-count.
+    fs.writeFileSync(file, A(3, 2, "2026-06-12T11:00:00Z"));
+    idx.applyTranscriptChange(file);
+
+    const after = idx.list().find((x) => x.key === "cli-orphan")!;
+    expect(after.tokens.input).toBe(3); // new file only — not 13
+    expect(after.tokens.output).toBe(2); // new file only — not 7
+    expect(after.turns).toBe(1); // one assistant entry in the rewrite
+  });
 });

@@ -99,14 +99,18 @@ export class SessionIndex {
     }
     if (stat.size === entry.offset) return;
 
-    const fd = fs.openSync(filePath, "r");
+    let fd: number | undefined;
     try {
+      fd = fs.openSync(filePath, "r");
       const buf = Buffer.alloc(stat.size - entry.offset);
       fs.readSync(fd, buf, 0, buf.length, entry.offset);
       entry.state = feed(entry.state, buf.toString("utf8"));
       entry.offset = stat.size;
+    } catch {
+      return; // open/read raced a delete (ENOENT), AV lock (EPERM/EBUSY),
+      // or fd exhaustion (EMFILE) — keep what we had, never crash the watcher
     } finally {
-      fs.closeSync(fd);
+      if (fd !== undefined) fs.closeSync(fd);
     }
   }
 
