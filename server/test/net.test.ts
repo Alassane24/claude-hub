@@ -1,0 +1,24 @@
+// server/test/net.test.ts
+import { describe, it, expect } from "vitest";
+import { isTailscaleIp, pickTailscaleIp } from "../src/net.js";
+
+describe("tailscale detection", () => {
+  it("matches the 100.64.0.0/10 CGNAT range only", () => {
+    expect(isTailscaleIp("100.69.165.27")).toBe(true);
+    expect(isTailscaleIp("100.64.0.1")).toBe(true);
+    expect(isTailscaleIp("100.127.255.254")).toBe(true);
+    expect(isTailscaleIp("100.128.0.1")).toBe(false); // past the /10
+    expect(isTailscaleIp("100.63.255.255")).toBe(false); // before the /10
+    expect(isTailscaleIp("10.200.187.124")).toBe(false); // apartment LAN
+    expect(isTailscaleIp("192.168.1.5")).toBe(false);
+  });
+
+  it("picks the first tailscale address from interface data", () => {
+    const ifaces = {
+      Ethernet: [{ family: "IPv4", address: "10.200.187.124" }],
+      Tailscale: [{ family: "IPv4", address: "100.69.165.27" }],
+    };
+    expect(pickTailscaleIp(ifaces as never)).toBe("100.69.165.27");
+    expect(pickTailscaleIp({ Eth: [{ family: "IPv4", address: "192.168.0.2" }] } as never)).toBeNull();
+  });
+});
