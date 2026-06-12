@@ -12,7 +12,6 @@ import { SessionIndex } from "../src/indexer.js";
 import { createServer } from "../src/server.js";
 
 const TOKEN = "t".repeat(48);
-const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 function emptyIndex(): SessionIndex {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hub-srv-"));
@@ -33,6 +32,51 @@ describe("api", () => {
       .set("Authorization", `Bearer ${TOKEN}`)
       .expect(200);
     expect(res.body).toEqual({ sessions: [], warnings: [] });
+  });
+
+  it("/api/sessions sorts RUNNING first, then lastActivityAt desc", async () => {
+    // Seed three CLI sessions: one fresh (RUNNING) and two stale (IDLE) with
+    // different last-activity times, then pin now() so statuses are deterministic.
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "hub-sort-"));
+    const projDir = path.join(root, "projects", "proj");
+    fs.mkdirSync(projDir, { recursive: true });
+    const now = Date.parse("2026-06-12T12:00:00Z");
+    const A = (ts: string) =>
+      JSON.stringify({
+        type: "assistant",
+        timestamp: ts,
+        message: { id: "m", model: "claude-fable-5", usage: { input_tokens: 1, output_tokens: 1 } },
+      }) + "\n";
+    // lastActivityAt = max(store, file mtime, transcript timestamp), so set BOTH
+    // the JSONL timestamp and the file mtime to the intended activity time.
+    const write = (name: string, ts: string) => {
+      const f = path.join(projDir, name);
+      fs.writeFileSync(f, A(ts));
+      const t = Date.parse(ts) / 1000;
+      fs.utimesSync(f, t, t);
+    };
+    // running: 30s ago (within 120s window) -> RUNNING
+    write("running.jsonl", "2026-06-12T11:59:30Z");
+    // idle-new: 1h ago, idle-old: 3h ago -> both IDLE, newer should come first
+    write("idle-new.jsonl", "2026-06-12T11:00:00Z");
+    write("idle-old.jsonl", "2026-06-12T09:00:00Z");
+
+    const idx = new SessionIndex({
+      storeRoot: path.join(root, "store"),
+      projectsRoot: path.join(root, "projects"),
+      now: () => now,
+    });
+    idx.scan();
+    const { app } = createServer(idx, { token: TOKEN, webDist: null });
+    const res = await request(app)
+      .get("/api/sessions")
+      .set("Authorization", `Bearer ${TOKEN}`)
+      .expect(200);
+
+    const keys = res.body.sessions.map((s: { key: string }) => s.key);
+    expect(keys).toEqual(["running", "idle-new", "idle-old"]);
+    expect(res.body.sessions[0].status).toBe("RUNNING");
+    expect(res.body.sessions[1].status).toBe("IDLE");
   });
 
   it("websocket: rejects bad token, sends snapshot on good token", async () => {

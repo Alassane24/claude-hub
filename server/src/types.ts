@@ -1,3 +1,7 @@
+// ⚠️ MUST mirror web/src/api.ts (SessionInfo + TokenTotals). The wire format is
+// untyped JSON with no shared package, so these two files are edited together —
+// change one, change the other, or fields silently go undefined on the client.
+
 export interface TokenTotals {
   input: number;
   output: number;
