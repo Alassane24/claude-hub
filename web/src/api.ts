@@ -47,12 +47,20 @@ export async function fetchSessions(): Promise<{ sessions: SessionInfo[]; warnin
   return res.json();
 }
 
-export function openSocket(onSessions: (s: SessionInfo[]) => void): WebSocket {
+export interface SocketHandlers {
+  onSnapshot: (sessions: SessionInfo[], warnings: string[]) => void;
+  /** Fired on EVERY inbound frame (including heartbeats) so the caller can run a
+   *  watchdog timer that detects a stalled/half-open stream. */
+  onAnyMessage?: () => void;
+}
+
+export function openSocket(handlers: SocketHandlers): WebSocket {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const ws = new WebSocket(`${proto}://${location.host}/ws?token=${getToken() ?? ""}`);
   ws.onmessage = (ev) => {
+    handlers.onAnyMessage?.();
     const msg = JSON.parse(ev.data);
-    if (msg.type === "sessions") onSessions(msg.sessions);
+    if (msg.type === "sessions") handlers.onSnapshot(msg.sessions, msg.warnings ?? []);
   };
   return ws;
 }

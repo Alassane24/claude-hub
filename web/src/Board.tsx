@@ -13,7 +13,15 @@ function shortModel(m: string | null): string {
   return m.replace("claude-", "");
 }
 
-export function Board({ sessions, showArchived }: { sessions: SessionInfo[]; showArchived: boolean }) {
+export function Board({
+  sessions,
+  showArchived,
+  warnings = [],
+}: {
+  sessions: SessionInfo[];
+  showArchived: boolean;
+  warnings?: string[];
+}) {
   const visible = sessions.filter((s) => showArchived || !s.isArchived);
   const running = visible.filter((s) => s.status === "RUNNING").length;
   return (
@@ -21,6 +29,11 @@ export function Board({ sessions, showArchived }: { sessions: SessionInfo[]; sho
       <div className="summary">
         <span className={running > 0 ? "pulse on" : "pulse"} />
         {running} running · {visible.length} sessions
+        {warnings.length > 0 && (
+          <span className="warn-chip" title={warnings.join("\n")}>
+            warning {warnings.length}
+          </span>
+        )}
       </div>
       <div className="grid">
         {visible.map((s) => (
