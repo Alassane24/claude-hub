@@ -21,4 +21,31 @@ describe("tailscale detection", () => {
     expect(pickTailscaleIp(ifaces as never)).toBe("100.69.165.27");
     expect(pickTailscaleIp({ Eth: [{ family: "IPv4", address: "192.168.0.2" }] } as never)).toBeNull();
   });
+
+  it("prefers the interface NAMED tailscale over an earlier CGNAT address elsewhere", () => {
+    // WARP/Netbird/CGNAT can hand a foreign adapter a 100.64/10 address that
+    // enumerates first. The interface named "Tailscale" must still win.
+    const ifaces = {
+      WARP: [{ family: "IPv4", address: "100.96.0.42" }], // CGNAT but NOT tailscale
+      Tailscale: [{ family: "IPv4", address: "100.69.165.27" }],
+    };
+    expect(pickTailscaleIp(ifaces as never)).toBe("100.69.165.27");
+  });
+
+  it("matches the tailscale interface name case-insensitively (e.g. tailscale0)", () => {
+    const ifaces = {
+      eth0: [{ family: "IPv4", address: "192.168.1.5" }],
+      tailscale0: [{ family: "IPv4", address: "100.100.100.100" }],
+    };
+    expect(pickTailscaleIp(ifaces as never)).toBe("100.100.100.100");
+  });
+
+  it("falls back to the CGNAT heuristic when no interface is named tailscale", () => {
+    const ifaces = {
+      Ethernet: [{ family: "IPv4", address: "10.200.187.124" }],
+      // a renamed/unusual adapter carrying the real tailnet IP, no "tailscale" name
+      utun3: [{ family: "IPv4", address: "100.69.165.27" }],
+    };
+    expect(pickTailscaleIp(ifaces as never)).toBe("100.69.165.27");
+  });
 });

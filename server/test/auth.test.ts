@@ -40,4 +40,18 @@ describe("auth", () => {
     expect(checkToken("short", TOKEN)).toBe(false);
     expect(checkToken(TOKEN, TOKEN)).toBe(true);
   });
+
+  it("checkToken returns false (never throws) for a non-string expected", () => {
+    // cfg.token can be undefined from a damaged config; Buffer.from(undefined)
+    // would throw and crash the WS upgrade path. Must fail closed instead.
+    expect(() => checkToken(TOKEN, undefined as unknown as string)).not.toThrow();
+    expect(checkToken(TOKEN, undefined as unknown as string)).toBe(false);
+    expect(checkToken(TOKEN, 12345 as unknown as string)).toBe(false);
+  });
+
+  it("checkToken returns false (never throws) for a non-string provided", () => {
+    expect(() => checkToken(42 as unknown as string, TOKEN)).not.toThrow();
+    expect(checkToken(42 as unknown as string, TOKEN)).toBe(false);
+    expect(checkToken(undefined, TOKEN)).toBe(false);
+  });
 });

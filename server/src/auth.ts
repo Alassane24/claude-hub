@@ -2,6 +2,10 @@ import crypto from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
 
 export function checkToken(provided: string | undefined, expected: string): boolean {
+  // Never throw: a non-string expected (e.g. cfg.token undefined from a damaged
+  // config) would make Buffer.from() throw, and on the WS 'upgrade' path that
+  // throw escapes as an uncaughtException and crashes the hub. Fail closed.
+  if (typeof provided !== "string" || typeof expected !== "string") return false;
   if (!provided) return false;
   const a = Buffer.from(provided);
   const b = Buffer.from(expected);
