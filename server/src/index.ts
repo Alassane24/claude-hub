@@ -28,8 +28,12 @@ const { app, attachWs } = createServer(index, { token: cfg.token, webDist });
  */
 const servers = new Map<string, http.Server>();
 const bound = new Set<string>();
+const RETRY_MS = 10_000;
 
 function listenOn(host: string): void {
+  // Already listening on this host — never re-enter listen() on a live server,
+  // or Node throws a synchronous ERR_SERVER_ALREADY_LISTEN that escapes as an
+  // uncaught exception and crashes the process.
   if (bound.has(host)) return;
 
   // Create the server for this host only once; reuse it on every retry.
@@ -39,10 +43,30 @@ function listenOn(host: string): void {
     // attachWs registers exactly one onUpdate listener — do it here, once.
     attachWs(server);
     server.on("error", (err) => {
-      bound.delete(host);
-      console.error(`[hub] bind failed on ${host}:`, (err as Error).message);
+      // An 'error' can fire either during a failed bind (server is not
+      // listening) or transiently after a successful one (server stays
+      // listening). Only treat the not-listening case as "unbound" so a live
+      // socket's state isn't corrupted — corrupting it would let the retry
+      // tick re-enter listen() on a still-listening server (the crash above).
+      const stillListening = (server as http.Server).listening;
+      if (!stillListening) bound.delete(host);
+      console.error(
+        `[hub] bind ${stillListening ? "error" : "failed"} on ${host}:`,
+        (err as Error).message,
+      );
+      // Retry every host (loopback included) on bind failure — at boot the port
+      // can be momentarily taken, and a never-retried 127.0.0.1 leaves the hub
+      // unreachable on localhost forever.
+      if (!stillListening) setTimeout(() => listenOn(host), RETRY_MS).unref();
     });
     servers.set(host, server);
+  }
+
+  // Second guard: a reused server may already be listening even when `bound`
+  // momentarily lagged (e.g. between the listen() call and its callback).
+  if (server.listening) {
+    bound.add(host);
+    return;
   }
 
   server.listen(cfg.port, host, () => {
@@ -54,10 +78,11 @@ function listenOn(host: string): void {
 listenOn("127.0.0.1");
 const ts = pickTailscaleIp();
 if (ts) listenOn(ts);
-// Tailscale may come up after the hub at boot — keep checking.
+// Tailscale may come up after the hub at boot — keep checking. listenOn() is a
+// no-op for hosts already bound, so re-calling it for the current IP is safe.
 setInterval(() => {
   const ip = pickTailscaleIp();
-  if (ip && !bound.has(ip)) listenOn(ip);
-}, 10_000).unref();
+  if (ip) listenOn(ip);
+}, RETRY_MS).unref();
 
 console.log(`[hub] token: ${cfg.token}`);
