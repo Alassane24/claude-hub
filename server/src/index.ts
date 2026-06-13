@@ -2,6 +2,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./config.js";
+import { openDb } from "./db.js";
 import { SessionIndex } from "./indexer.js";
 import { createServer } from "./server.js";
 import { pickTailscaleIp } from "./net.js";
@@ -10,8 +11,10 @@ import { startWatchers } from "./watcher.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(here, "..", "..");
 
-const cfg = loadConfig(path.join(projectRoot, "data"));
-const index = new SessionIndex({ storeRoot: cfg.storeRoot, projectsRoot: cfg.projectsRoot });
+const dataDir = path.join(projectRoot, "data");
+const cfg = loadConfig(dataDir);
+const db = openDb(dataDir);
+const index = new SessionIndex({ storeRoot: cfg.storeRoot, projectsRoot: cfg.projectsRoot, db });
 
 console.log(`[hub] scanning ${cfg.storeRoot} + ${cfg.projectsRoot} ...`);
 index.scan();
@@ -19,7 +22,7 @@ console.log(`[hub] indexed ${index.list().length} sessions`);
 startWatchers(index, cfg.storeRoot, cfg.projectsRoot);
 
 const webDist = path.join(projectRoot, "web", "dist");
-const { app, attachWs } = createServer(index, { token: cfg.token, webDist });
+const { app, attachWs } = createServer(index, { token: cfg.token, webDist, db });
 
 /**
  * One server instance per host — created once, reused across bind retries.

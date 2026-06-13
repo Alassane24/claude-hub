@@ -32,8 +32,15 @@ describe("auth", () => {
       .expect(200);
   });
 
-  it("accepts query token", async () => {
-    await request(app()).get(`/api/ping?token=${TOKEN}`).expect(200);
+  it("rejects query token on a default (Bearer-only) route", async () => {
+    await request(app()).get(`/api/ping?token=${TOKEN}`).expect(401);
+  });
+
+  it("accepts query token only when allowQuery is set", async () => {
+    const a = express();
+    a.use("/api", authMiddleware(TOKEN, { allowQuery: true }));
+    a.get("/api/ping", (_req, res) => res.json({ ok: true }));
+    await request(a).get(`/api/ping?token=${TOKEN}`).expect(200);
   });
 
   it("checkToken is false for length mismatch (no throw)", () => {

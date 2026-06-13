@@ -13,12 +13,19 @@ export function checkToken(provided: string | undefined, expected: string): bool
   return crypto.timingSafeEqual(a, b);
 }
 
-export function authMiddleware(expected: string) {
+/** Bearer-token middleware. `allowQuery` (default false) additionally accepts
+ *  `?token=`; REST routes leave it off (a token in a URL leaks via logs/referrer)
+ *  and only the WS upgrade — which can't set headers from a browser — reads the
+ *  query token directly via checkToken(). */
+export function authMiddleware(expected: string, opts: { allowQuery?: boolean } = {}) {
   return (req: Request, res: Response, next: NextFunction) => {
     const header = req.headers.authorization;
     const bearer = header?.startsWith("Bearer ") ? header.slice(7) : undefined;
-    const query = typeof req.query.token === "string" ? req.query.token : undefined;
-    if (checkToken(bearer, expected) || checkToken(query, expected)) return next();
+    if (checkToken(bearer, expected)) return next();
+    if (opts.allowQuery) {
+      const query = typeof req.query.token === "string" ? req.query.token : undefined;
+      if (checkToken(query, expected)) return next();
+    }
     res.status(401).json({ error: "unauthorized" });
   };
 }
