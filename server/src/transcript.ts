@@ -27,6 +27,11 @@ function endsWithQuestion(text: string): boolean {
   return /\?[\s*_`)\]}"']*$/.test(text);
 }
 
+/** All token fields are exactly zero. */
+function isZeroTotals(t: TokenTotals): boolean {
+  return t.input === 0 && t.output === 0 && t.cacheWrite === 0 && t.cacheRead === 0;
+}
+
 /** The WAITING heuristic (spec §Attention engine): only meaningful when the
  *  session is IDLE — the caller (indexer) checks status/archived; this checks
  *  the transcript-side signal. */
@@ -189,7 +194,14 @@ export function feed(state: ParseState, chunk: string): ParseState {
           s.tokens.output += next.output - s.lastAssistantUsage.output;
           s.tokens.cacheWrite += next.cacheWrite - s.lastAssistantUsage.cacheWrite;
           s.tokens.cacheRead += next.cacheRead - s.lastAssistantUsage.cacheRead;
-          if (s.lastAssistantDay !== null) bumpDay(s.dayTokens, s.lastAssistantDay, negate(s.lastAssistantUsage));
+          if (s.lastAssistantDay !== null) {
+            bumpDay(s.dayTokens, s.lastAssistantDay, negate(s.lastAssistantUsage));
+            // Midnight straddle: subtracting the old contribution can zero out the
+            // pre-midnight bucket. Drop the all-zero key so the indexer doesn't
+            // mirror a no-op zero row into usage_daily (REPLACE = subtract+add).
+            if (lineDay !== s.lastAssistantDay && isZeroTotals(s.dayTokens[s.lastAssistantDay]))
+              delete s.dayTokens[s.lastAssistantDay];
+          }
           bumpDay(s.dayTokens, lineDay, next);
         } else {
           // New assistant response (new id, or a line with no id we can't dedup).
@@ -210,7 +222,7 @@ export function feed(state: ParseState, chunk: string): ParseState {
       const blocks = Array.isArray(message.content) ? message.content : [];
       if (!isRepeat) {
         s.lastAssistantText = "";
-        const tsForRing = !Number.isNaN(ts) ? ts : s.lastTimestamp;
+        const tsForRing = !Number.isNaN(ts) ? ts : s.lastTimestamp || Date.now();
         s.recentTurns.push({ ts: tsForRing, text: "" });
         if (s.recentTurns.length > RING_MAX) s.recentTurns.splice(0, s.recentTurns.length - RING_MAX);
       }

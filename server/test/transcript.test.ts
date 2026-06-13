@@ -1,7 +1,6 @@
 // server/test/transcript.test.ts
 import { describe, it, expect } from "vitest";
-import { emptyParseState, feed } from "../src/transcript.js";
-import { dayKey, deriveWaiting } from "../src/transcript.js";
+import { emptyParseState, feed, dayKey, deriveWaiting } from "../src/transcript.js";
 
 const assistant = (tokens: Partial<Record<string, number>>, ts: string, id?: string) =>
   JSON.stringify({
@@ -309,5 +308,50 @@ describe("recent turns ring", () => {
     }
     expect(s.recentTurns).toHaveLength(20);
     expect(s.recentTurns[19].text).toBe("turn 24");
+  });
+
+  it("caps lastAssistantText at 500 and ring text at 200", () => {
+    // One response (one id) whose text blocks total well over 500 chars. The
+    // re-slice on every text block must converge to exactly the caps:
+    // lastAssistantText -> 500, recentTurns[0].text -> 200.
+    let s = emptyParseState();
+    const big = "x".repeat(300); // two blocks -> 300 + 1 space + 300 = 601 chars pre-cap
+    s = feed(
+      s,
+      aLine("m1", { type: "text", text: big }, "2026-06-12T10:00:00Z") +
+        aLine("m1", { type: "text", text: big }, "2026-06-12T10:00:01Z"),
+    );
+    expect(s.lastAssistantText.length).toBe(500);
+    expect(s.recentTurns).toHaveLength(1);
+    expect(s.recentTurns[0].text.length).toBe(200);
+    // The ring text is a strict prefix of the (capped) lastAssistantText.
+    expect(s.lastAssistantText.startsWith(s.recentTurns[0].text)).toBe(true);
+  });
+
+  it("ring text caps to 200 even when lastAssistantText exceeds 200 but is under 500", () => {
+    // Distinguishes RING_TEXT_CAP (200) from LAST_TEXT_CAP (500): a single block
+    // of 300 chars stays whole in lastAssistantText but is clipped in the ring.
+    let s = emptyParseState();
+    s = feed(s, aLine("m1", { type: "text", text: "y".repeat(300) }, "2026-06-12T10:00:00Z"));
+    expect(s.lastAssistantText.length).toBe(300);
+    expect(s.recentTurns[0].text.length).toBe(200);
+  });
+});
+
+describe("day bucket cleanup on midnight straddle", () => {
+  it("drops the pre-midnight bucket key once a repeat zeroes it out", () => {
+    let s = emptyParseState();
+    const before = "2026-06-11T23:59:59";
+    const after = "2026-06-12T00:00:01";
+    s = feed(
+      s,
+      aLine("m1", { type: "text", text: "a" }, before, { input: 10, output: 5 }) +
+        aLine("m1", { type: "text", text: "b" }, after, { input: 10, output: 7 }),
+    );
+    const dBefore = dayKey(Date.parse(before));
+    const dAfter = dayKey(Date.parse(after));
+    // The all-zero pre-midnight key is removed entirely (no zero row to mirror).
+    expect(Object.prototype.hasOwnProperty.call(s.dayTokens, dBefore)).toBe(false);
+    expect(s.dayTokens[dAfter]).toEqual({ input: 10, output: 7, cacheWrite: 0, cacheRead: 0 });
   });
 });
