@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { readStore, type CoworkSession } from "./cowork-store.js";
+import { readStore, readStoreFile, type CoworkSession } from "./cowork-store.js";
 import { emptyParseState, feed, type ParseState } from "./transcript.js";
 import type { SessionInfo } from "./types.js";
 import { emptyTokens } from "./types.js";
@@ -159,6 +159,18 @@ export class SessionIndex {
     const { sessions, warnings } = readStore(this.storeRoot);
     this.storeSessions = sessions;
     this.warnings = warnings;
+    this.emit();
+  }
+
+  /** Re-read a single changed local_*.json and splice it into storeSessions,
+   *  replacing the prior row for the same coworkId. Falls back silently if the
+   *  file is now unreadable (an unlink will arrive separately and full-rescan). */
+  applyStoreFileChange(filePath: string): void {
+    const session = readStoreFile(filePath);
+    if (!session) return;
+    const i = this.storeSessions.findIndex((s) => s.coworkId === session.coworkId);
+    if (i >= 0) this.storeSessions[i] = session;
+    else this.storeSessions.push(session);
     this.emit();
   }
 

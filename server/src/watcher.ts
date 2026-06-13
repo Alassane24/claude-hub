@@ -41,9 +41,8 @@ export function startWatchers(
   projectsRoot: string,
 ): FSWatcher[] {
   const onTranscript = makeDebouncer((p) => index.applyTranscriptChange(p), TRANSCRIPT_DEBOUNCE_MS);
-  const onStore = makeDebouncer(() => index.applyStoreChange(), STORE_DEBOUNCE_MS);
-  // Deletions are routed immediately (not debounced): there is nothing to read,
-  // and a debounced change firing after the delete would re-create the entry.
+  const onStoreFile = makeDebouncer((p) => index.applyStoreFileChange(p), STORE_DEBOUNCE_MS);
+  const onStoreRescan = makeDebouncer(() => index.applyStoreChange(), STORE_DEBOUNCE_MS);
   const onTranscriptRemove = (p: string) => index.removeTranscript(p);
 
   const tw = chokidar
@@ -55,9 +54,9 @@ export function startWatchers(
 
   const sw = chokidar
     .watch(storeRoot, { ignoreInitial: true, depth: STORE_WATCH_DEPTH })
-    .on("add", () => onStore("store"))
-    .on("change", () => onStore("store"))
-    .on("unlink", () => onStore("store"))
+    .on("add", (p) => p.endsWith(".json") && onStoreFile(p))
+    .on("change", (p) => p.endsWith(".json") && onStoreFile(p))
+    .on("unlink", () => onStoreRescan("store")) // deleted file: simplest to rescan
     .on("error", (err) => console.error("[hub] store watcher error:", err));
 
   return [tw, sw];

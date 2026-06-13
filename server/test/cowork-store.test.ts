@@ -3,7 +3,7 @@ import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { readStore } from "../src/cowork-store.js";
+import { readStore, readStoreFile } from "../src/cowork-store.js";
 
 function makeStore(): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hub-store-"));
@@ -51,5 +51,21 @@ describe("readStore", () => {
   it("returns empty for a missing root", () => {
     const { sessions } = readStore("Q:\\does\\not\\exist");
     expect(sessions).toEqual([]);
+  });
+});
+
+describe("readStoreFile", () => {
+  it("parses a single session file", () => {
+    const root = makeStore();
+    const file = path.join(root, "org-uuid", "user-uuid", "local_abc.json");
+    const s = readStoreFile(file)!;
+    expect(s.coworkId).toBe("local_abc");
+    expect(s.cliSessionId).toBe("cli-111");
+  });
+
+  it("returns null for a corrupt or missing file", () => {
+    const root = makeStore();
+    expect(readStoreFile(path.join(root, "org-uuid", "user-uuid", "local_bad.json"))).toBeNull();
+    expect(readStoreFile("Q:\\nope.json")).toBeNull();
   });
 });

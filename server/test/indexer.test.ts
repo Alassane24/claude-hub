@@ -365,3 +365,21 @@ describe("SessionIndex persistence", () => {
     expect(idx.getState("nope")).toBeNull();
   });
 });
+
+describe("SessionIndex.applyStoreFileChange", () => {
+  it("splices a single changed store file without dropping others", () => {
+    const { storeRoot, projectsRoot } = fixture();
+    const idx = new SessionIndex({ storeRoot, projectsRoot, now: () => Date.parse("2026-06-12T12:00:00Z") });
+    idx.scan();
+    const userDir = path.join(storeRoot, "org", "user");
+    // add a new store file after the initial scan
+    fs.writeFileSync(
+      path.join(userDir, "local_two.json"),
+      JSON.stringify({ sessionId: "local_two", cliSessionId: "cli-zzz", title: "Second", lastActivityAt: Date.parse("2026-06-12T10:00:00Z") }),
+    );
+    idx.applyStoreFileChange(path.join(userDir, "local_two.json"));
+    const list = idx.list();
+    expect(list.find((s) => s.title === "Second")).toBeTruthy();
+    expect(list.find((s) => s.key === "cli-aaa")).toBeTruthy(); // existing preserved
+  });
+});

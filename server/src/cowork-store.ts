@@ -38,6 +38,29 @@ function listDirs(p: string): string[] {
   }
 }
 
+/** Parse one local_*.json. Returns null on missing/corrupt file (caller decides
+ *  whether to warn). Mirrors the per-field tolerance of readStore(). */
+export function readStoreFile(filePath: string): CoworkSession | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    return {
+      coworkId: str(raw.sessionId) ?? path.basename(filePath, ".json"),
+      cliSessionId: str(raw.cliSessionId),
+      title: str(raw.title),
+      cwd: str(raw.cwd),
+      model: str(raw.model),
+      effort: str(raw.effort),
+      permissionMode: str(raw.permissionMode),
+      isArchived: raw.isArchived === true,
+      createdAt: num(raw.createdAt),
+      lastActivityAt: num(raw.lastActivityAt),
+      completedTurns: num(raw.completedTurns),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function readStore(storeRoot: string): StoreResult {
   const sessions: CoworkSession[] = [];
   const warnings: string[] = [];
