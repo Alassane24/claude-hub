@@ -5,10 +5,11 @@ import https from "node:https";
  * Minimal fetch-shaped adapter over Node's http/https modules.
  *
  * WHY NOT global fetch: undici (Node's built-in fetch) enforces the WHATWG Fetch
- * "bad ports" blocklist, and the hub's port 4190 (ManageSieve / sieve) is ON that
- * list — so `fetch('http://127.0.0.1:4190/...')` rejects with "bad port". Node's
- * http module has no such block, and the browser web UI is unaffected (Chrome's
- * list differs + the page is same-origin from :4190). So the hook uses this.
+ * "bad ports" blocklist. The hub originally ran on port 4190 (ManageSieve), which
+ * IS on that list — undici `fetch` rejected it with "bad port", AND Safari/WebKit
+ * refused to even navigate to it (blank page on iPhone). The hub moved to 4193 (a
+ * clean port) to fix that. We KEEP this node-http adapter regardless: it has no
+ * bad-port block, works on any port, and removes the whole class of surprise.
  *
  * Supports exactly the subset gate.mjs needs: { method, headers, body, signal }
  * and a response with { ok, status, json() }. Honors an AbortSignal (e.g.

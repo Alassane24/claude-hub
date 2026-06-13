@@ -19,8 +19,8 @@ let payload = {};
 try { payload = JSON.parse(readStdin()); } catch { process.exit(0); } // unparseable -> defer
 
 try {
-  // httpFetch (node http), NOT global fetch — undici blocks the hub's port 4190
-  // as a WHATWG "bad port". See hooks/lib/http-fetch.mjs.
+  // httpFetch (node http), NOT global fetch — see hooks/lib/http-fetch.mjs
+  // (avoids the WHATWG bad-port class that forced the 4190 -> 4193 move).
   const out = await decideFromHook({ payload, env: process.env, fetchImpl: httpFetch, config: loadConfig(process.env) });
   if (out) process.stdout.write(out);
 } catch {

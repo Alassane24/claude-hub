@@ -2,7 +2,7 @@
 ' then open the hub in a clean Chrome app window (falls back to the default
 ' browser if Chrome isn't found). The desktop shortcut points here.
 Option Explicit
-Const URL = "http://127.0.0.1:4190"
+Const URL = "http://127.0.0.1:4193"
 Const PROJ = "A:\Cowork\Projects\claude-hub"
 Dim sh: Set sh = CreateObject("WScript.Shell")
 Dim fso: Set fso = CreateObject("Scripting.FileSystemObject")

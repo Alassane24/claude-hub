@@ -45,7 +45,7 @@ export function loadConfig(dataDir: string): HubConfig {
   return {
     token,
     dataDir,
-    port: Number(process.env.CLAUDE_HUB_PORT ?? 4190),
+    port: Number(process.env.CLAUDE_HUB_PORT ?? 4193),
     storeRoot:
       process.env.CLAUDE_HUB_STORE_ROOT ??
       path.join(process.env.APPDATA ?? "", "Claude", "claude-code-sessions"),

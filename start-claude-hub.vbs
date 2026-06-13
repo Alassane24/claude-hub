@@ -1,12 +1,12 @@
 ' Auto-start Claude Hub (hidden) at logon. Mirrors the SPACESTATION Control
 ' Center launcher pattern. Copy this file into shell:startup to enable; delete
-' that copy to undo. Idempotent: if the hub is already serving on :4190 it does
+' that copy to undo. Idempotent: if the hub is already serving on :4193 it does
 ' nothing, so a manual `npm start` and the autostart never collide.
 ' Logs to data\hub.log inside the repo.
 Option Explicit
 
 Const PROJ = "A:\Cowork\Projects\claude-hub"
-Dim PING: PING = "http://localhost:4190/api/health"
+Dim PING: PING = "http://localhost:4193/api/health"
 Dim sh: Set sh = CreateObject("WScript.Shell")
 
 Function ServerUp()

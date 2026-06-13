@@ -26,7 +26,7 @@ export async function decideFromHook({ payload, env, fetchImpl, sleep, config, o
   const { route, summary } = classify(toolName, payload.tool_input || {}, cfg);
   if (!route) return "";
 
-  const hubUrl = (env.CLAUDE_HUB_URL || "http://127.0.0.1:4190").replace(/\/$/, "");
+  const hubUrl = (env.CLAUDE_HUB_URL || "http://127.0.0.1:4193").replace(/\/$/, "");
   const headers = { "Content-Type": "application/json", Authorization: `Bearer ${env.CLAUDE_HUB_TOKEN || ""}` };
 
   let id;
