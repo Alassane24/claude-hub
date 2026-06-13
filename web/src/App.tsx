@@ -9,6 +9,7 @@ import { UsageHeader } from "./UsageHeader";
 import { ProjectPage } from "./ProjectPage";
 import { ProjectManager } from "./ProjectManager";
 import { chime, setSoundEnabled, soundEnabled } from "./sound";
+import { applyTheme, getTheme, setTheme, THEMES, type ThemeId } from "./theme";
 
 const RECONNECT_DELAY_MS = 3000;
 const WATCHDOG_MS = 120_000;
@@ -21,6 +22,7 @@ export function App() {
   const [selected, setSelected] = useState<string | null>(null); // null=all, UNASSIGNED, or project id
   const [managing, setManaging] = useState(false);
   const [sound, setSound] = useState(soundEnabled());
+  const [theme, setThemeState] = useState<ThemeId>(getTheme());
   const [input, setInput] = useState("");
   const [, setTick] = useState(0);
 
@@ -108,6 +110,9 @@ export function App() {
     return () => clearInterval(id);
   }, []);
 
+  // Apply the saved theme on mount (index.html ships the default to avoid FOUC).
+  useEffect(() => { applyTheme(theme); }, [theme]);
+
   const filteredSessions = useMemo(() => {
     if (!state) return [];
     if (selected === null) return state.sessions;
@@ -157,6 +162,20 @@ export function App() {
           <button className="nav manage" onClick={() => setManaging(true)}>＋ Manage projects</button>
         </nav>
         <div className="toggles">
+          <div className="sidebar-head">Theme</div>
+          <div className="theme-row">
+            {THEMES.map((t) => (
+              <button
+                key={t.id}
+                className={theme === t.id ? "theme-swatch on" : "theme-swatch"}
+                style={{ background: t.swatch }}
+                title={t.label}
+                aria-label={`Theme: ${t.label}`}
+                aria-pressed={theme === t.id}
+                onClick={() => { setThemeState(t.id); setTheme(t.id); }}
+              />
+            ))}
+          </div>
           <label><input type="checkbox" checked={sound} onChange={(e) => { setSound(e.target.checked); setSoundEnabled(e.target.checked); }} /> sound</label>
           <label><input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} /> archived</label>
         </div>
