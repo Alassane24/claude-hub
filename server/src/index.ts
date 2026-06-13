@@ -10,6 +10,7 @@ import { pickTailscaleIp, hubUrlFor } from "./net.js";
 import { startWatchers } from "./watcher.js";
 import { seedProjects } from "./seed.js";
 import { exportBackup } from "./backup.js";
+import { seedApprovalConfig } from "./approval-defaults.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(here, "..", "..");
@@ -24,6 +25,7 @@ if (!db.getMeta("ntfy_topic")) {
   db.setMeta("ntfy_topic", `claude-hub-${crypto.randomBytes(12).toString("hex")}`);
 }
 if (!db.getMeta("hub_title")) db.setMeta("hub_title", "Claude Hub");
+seedApprovalConfig(dataDir); // the hook's tunable route-list
 
 const index = new SessionIndex({ storeRoot: cfg.storeRoot, projectsRoot: cfg.projectsRoot, db });
 
