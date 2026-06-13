@@ -4,6 +4,9 @@ import type { TokenTotals } from "./types.js";
 
 export const UNASSIGNED = "__unassigned__";
 
+/** How many heaviest sessions `topSessions` returns (sorted by all-time tokens). */
+export const TOP_SESSIONS_LIMIT = 5;
+
 export interface Bucketed {
   today: TokenTotals;
   week: TokenTotals;
@@ -94,6 +97,6 @@ export function aggregateUsage(
     topSessions: [...sessionTotal.entries()]
       .map(([key, total]) => ({ key, total }))
       .sort((a, b) => b.total - a.total)
-      .slice(0, 5),
+      .slice(0, TOP_SESSIONS_LIMIT),
   };
 }
