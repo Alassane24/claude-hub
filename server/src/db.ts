@@ -43,6 +43,42 @@ export interface AttentionRow {
   dismissedAt: number | null;
 }
 
+export interface ApprovalRow {
+  id: string;
+  sessionKey: string;
+  tool: string;
+  summary: string;
+  cwd: string;
+  createdAt: number;
+  status: "pending" | "allow" | "deny" | "expired";
+  decidedAt: number | null;
+  note: string | null;
+}
+
+export interface RelayPairRow {
+  id: string;
+  coderKey: string;
+  supervisorKey: string;
+  projectId: string | null;
+  template: string;
+  gitDiff: boolean;
+  active: boolean;
+  rounds: number;
+  createdAt: number;
+}
+
+export interface RelayHandoffRow {
+  id: string;
+  pairId: string;
+  direction: "coder_to_supervisor" | "supervisor_to_coder";
+  sourceKey: string;
+  marker: string;
+  text: string;
+  createdAt: number;
+  status: "pending" | "sent";
+  sentAt: number | null;
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -85,6 +121,39 @@ CREATE TABLE IF NOT EXISTS attention (
   notified_at INTEGER,
   dismissed_at INTEGER,
   PRIMARY KEY (session_key, marker)
+);
+CREATE TABLE IF NOT EXISTS approvals (
+  id TEXT PRIMARY KEY,
+  session_key TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  cwd TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  decided_at INTEGER,
+  note TEXT
+);
+CREATE TABLE IF NOT EXISTS relay_pairs (
+  id TEXT PRIMARY KEY,
+  coder_key TEXT NOT NULL,
+  supervisor_key TEXT NOT NULL,
+  project_id TEXT,
+  template TEXT NOT NULL,
+  git_diff INTEGER NOT NULL,
+  active INTEGER NOT NULL,
+  rounds INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS relay_handoffs (
+  id TEXT PRIMARY KEY,
+  pair_id TEXT NOT NULL,
+  direction TEXT NOT NULL,
+  source_key TEXT NOT NULL,
+  marker TEXT NOT NULL,
+  text TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  sent_at INTEGER
 );
 `;
 
@@ -347,6 +416,102 @@ export class HubDb {
     this.raw
       .prepare("UPDATE attention SET dismissed_at = ? WHERE session_key = ? AND marker = ?")
       .run(now, sessionKey, marker);
+  }
+
+  // --- approvals ---
+  createApproval(a: Omit<ApprovalRow, "status" | "decidedAt" | "note">): string {
+    this.raw
+      .prepare("INSERT INTO approvals (id, session_key, tool, summary, cwd, created_at, status) VALUES (?, ?, ?, ?, ?, ?, 'pending')")
+      .run(a.id, a.sessionKey, a.tool, a.summary, a.cwd, a.createdAt);
+    return a.id;
+  }
+  getApproval(id: string): ApprovalRow | null {
+    const r = this.raw.prepare("SELECT * FROM approvals WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return r ? this.approvalRow(r) : null;
+  }
+  listApprovals(): ApprovalRow[] {
+    return (this.raw.prepare("SELECT * FROM approvals ORDER BY created_at ASC").all() as Array<Record<string, unknown>>).map((r) => this.approvalRow(r));
+  }
+  private approvalRow(r: Record<string, unknown>): ApprovalRow {
+    return {
+      id: r.id as string, sessionKey: r.session_key as string, tool: r.tool as string,
+      summary: r.summary as string, cwd: r.cwd as string, createdAt: r.created_at as number,
+      status: r.status as ApprovalRow["status"], decidedAt: (r.decided_at as number | null) ?? null,
+      note: (r.note as string | null) ?? null,
+    };
+  }
+  /** First decision wins (idempotent): only updates a row still pending. */
+  decideApproval(id: string, decision: "allow" | "deny", note: string | null, now: number): void {
+    this.raw
+      .prepare("UPDATE approvals SET status = ?, note = ?, decided_at = ? WHERE id = ? AND status = 'pending'")
+      .run(decision, note, now, id);
+  }
+  expireApproval(id: string, now: number): void {
+    this.raw.prepare("UPDATE approvals SET status = 'expired', decided_at = ? WHERE id = ? AND status = 'pending'").run(now, id);
+  }
+  /** Remove resolved (non-pending) rows whose created_at is older than (now - keepMs).
+   *  `now` is injected (default 0) to match this class's convention of taking time
+   *  as a parameter rather than reading the clock — production callers pass the
+   *  real now; tests pass deterministic timestamps. */
+  pruneApprovals(keepMs: number, now = 0): void {
+    this.raw.prepare("DELETE FROM approvals WHERE status != 'pending' AND created_at < ?").run(now - keepMs);
+  }
+
+  // --- relay pairs ---
+  insertRelayPair(p: RelayPairRow): void {
+    this.raw
+      .prepare("INSERT INTO relay_pairs (id, coder_key, supervisor_key, project_id, template, git_diff, active, rounds, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(p.id, p.coderKey, p.supervisorKey, p.projectId, p.template, p.gitDiff ? 1 : 0, p.active ? 1 : 0, p.rounds, p.createdAt);
+  }
+  listRelayPairs(): RelayPairRow[] {
+    return (this.raw.prepare("SELECT * FROM relay_pairs ORDER BY created_at ASC").all() as Array<Record<string, unknown>>).map((r) => ({
+      id: r.id as string, coderKey: r.coder_key as string, supervisorKey: r.supervisor_key as string,
+      projectId: (r.project_id as string | null) ?? null, template: r.template as string,
+      gitDiff: r.git_diff === 1, active: r.active === 1, rounds: r.rounds as number, createdAt: r.created_at as number,
+    }));
+  }
+  updateRelayPair(id: string, patch: Partial<Pick<RelayPairRow, "coderKey" | "supervisorKey" | "projectId" | "template" | "gitDiff" | "active" | "rounds">>): boolean {
+    const cur = this.listRelayPairs().find((p) => p.id === id);
+    if (!cur) return false;
+    const m = { ...cur, ...patch };
+    this.raw
+      .prepare("UPDATE relay_pairs SET coder_key = ?, supervisor_key = ?, project_id = ?, template = ?, git_diff = ?, active = ?, rounds = ? WHERE id = ?")
+      .run(m.coderKey, m.supervisorKey, m.projectId, m.template, m.gitDiff ? 1 : 0, m.active ? 1 : 0, m.rounds, id);
+    return true;
+  }
+  deleteRelayPair(id: string): void {
+    this.raw.prepare("DELETE FROM relay_pairs WHERE id = ?").run(id);
+    this.raw.prepare("DELETE FROM relay_handoffs WHERE pair_id = ?").run(id);
+  }
+
+  // --- relay handoffs ---
+  insertRelayHandoff(h: Omit<RelayHandoffRow, "status" | "sentAt">): void {
+    this.raw
+      .prepare("INSERT INTO relay_handoffs (id, pair_id, direction, source_key, marker, text, created_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')")
+      .run(h.id, h.pairId, h.direction, h.sourceKey, h.marker, h.text, h.createdAt);
+  }
+  getHandoff(id: string): RelayHandoffRow | null {
+    const r = this.raw.prepare("SELECT * FROM relay_handoffs WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return r ? this.handoffRow(r) : null;
+  }
+  listHandoffsForPair(pairId: string): RelayHandoffRow[] {
+    return (this.raw.prepare("SELECT * FROM relay_handoffs WHERE pair_id = ? ORDER BY created_at ASC").all(pairId) as Array<Record<string, unknown>>).map((r) => this.handoffRow(r));
+  }
+  listHandoffs(): RelayHandoffRow[] {
+    return (this.raw.prepare("SELECT * FROM relay_handoffs ORDER BY created_at ASC").all() as Array<Record<string, unknown>>).map((r) => this.handoffRow(r));
+  }
+  hasHandoffForMarker(pairId: string, marker: string): boolean {
+    return !!this.raw.prepare("SELECT 1 FROM relay_handoffs WHERE pair_id = ? AND marker = ? LIMIT 1").get(pairId, marker);
+  }
+  markHandoffSent(id: string, now: number): void {
+    this.raw.prepare("UPDATE relay_handoffs SET status = 'sent', sent_at = ? WHERE id = ?").run(now, id);
+  }
+  private handoffRow(r: Record<string, unknown>): RelayHandoffRow {
+    return {
+      id: r.id as string, pairId: r.pair_id as string, direction: r.direction as RelayHandoffRow["direction"],
+      sourceKey: r.source_key as string, marker: r.marker as string, text: r.text as string,
+      createdAt: r.created_at as number, status: r.status as RelayHandoffRow["status"], sentAt: (r.sent_at as number | null) ?? null,
+    };
   }
 }
 

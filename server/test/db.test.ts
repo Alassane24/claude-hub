@@ -157,3 +157,61 @@ describe("openDb", () => {
     reopened.close();
   });
 });
+
+describe("approvals", () => {
+  it("creates, lists pending, and decides", () => {
+    const db = openDb(tmp());
+    const id = db.createApproval({ id: "a1", sessionKey: "s1", tool: "Bash", summary: "git commit -m x", cwd: "A:/p", createdAt: 1000 });
+    expect(id).toBe("a1");
+    expect(db.listApprovals().filter((a) => a.status === "pending")).toHaveLength(1);
+    expect(db.getApproval("a1")!.summary).toBe("git commit -m x");
+    db.decideApproval("a1", "allow", null, 2000);
+    const row = db.getApproval("a1")!;
+    expect(row.status).toBe("allow");
+    expect(row.decidedAt).toBe(2000);
+    // deciding again is a no-op (idempotent: first decision wins)
+    db.decideApproval("a1", "deny", "no", 3000);
+    expect(db.getApproval("a1")!.status).toBe("allow");
+  });
+
+  it("expires a pending approval and prunes old resolved rows", () => {
+    const db = openDb(tmp());
+    db.createApproval({ id: "a1", sessionKey: "s", tool: "Write", summary: "f", cwd: "", createdAt: 1 });
+    db.expireApproval("a1", 5);
+    expect(db.getApproval("a1")!.status).toBe("expired");
+    db.createApproval({ id: "a2", sessionKey: "s", tool: "Write", summary: "f", cwd: "", createdAt: 1 });
+    db.decideApproval("a2", "deny", null, 10);
+    db.pruneApprovals(100); // remove resolved rows older than (now - keep); here keep all by passing cutoff 0
+    expect(db.getApproval("a2")).toBeTruthy();
+    db.pruneApprovals(0, 1_000_000); // cutoff in the future -> prune both resolved (a1 expired, a2 denied)
+    expect(db.getApproval("a1")).toBeNull();
+    expect(db.getApproval("a2")).toBeNull();
+  });
+});
+
+describe("relay pairs + handoffs", () => {
+  it("round-trips a pair and updates it", () => {
+    const db = openDb(tmp());
+    db.insertRelayPair({ id: "p1", coderKey: "c", supervisorKey: "s", projectId: null, template: "REVIEW:\n{{output}}", gitDiff: true, active: true, rounds: 0, createdAt: 1 });
+    const all = db.listRelayPairs();
+    expect(all).toHaveLength(1);
+    expect(all[0].gitDiff).toBe(true);
+    db.updateRelayPair("p1", { active: false, rounds: 2 });
+    expect(db.listRelayPairs()[0].active).toBe(false);
+    expect(db.listRelayPairs()[0].rounds).toBe(2);
+    db.deleteRelayPair("p1");
+    expect(db.listRelayPairs()).toEqual([]);
+  });
+
+  it("records handoffs and marks them sent", () => {
+    const db = openDb(tmp());
+    db.insertRelayHandoff({ id: "h1", pairId: "p1", direction: "coder_to_supervisor", sourceKey: "c", marker: "m1", text: "do review", createdAt: 5 });
+    expect(db.getHandoff("h1")!.status).toBe("pending");
+    expect(db.listHandoffsForPair("p1")).toHaveLength(1);
+    expect(db.hasHandoffForMarker("p1", "m1")).toBe(true);
+    expect(db.hasHandoffForMarker("p1", "nope")).toBe(false);
+    db.markHandoffSent("h1", 9);
+    expect(db.getHandoff("h1")!.status).toBe("sent");
+    expect(db.getHandoff("h1")!.sentAt).toBe(9);
+  });
+});
