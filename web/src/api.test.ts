@@ -116,3 +116,18 @@ describe("openSocket()", () => {
     expect(onSnapshot.mock.calls[0][0]).toMatchObject({ type: "sessions" });
   });
 });
+
+describe("approvals + relay calls", () => {
+  it("decideApproval and markHandoffSent hit the right endpoints", async () => {
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+      calls.push(`${init.method} ${url}`);
+      return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+    }));
+    const { decideApproval, markHandoffSent } = await import("./api");
+    await decideApproval("a1", "deny", "x");
+    await markHandoffSent("h1");
+    expect(calls).toContain("POST /api/approvals/a1/decide");
+    expect(calls).toContain("POST /api/relay/handoffs/h1/sent");
+  });
+});

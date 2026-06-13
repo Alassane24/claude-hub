@@ -57,6 +57,33 @@ export interface UsageSummary {
   topSessions: Array<{ key: string; total: number }>;
 }
 
+export interface ApprovalRow {
+  id: string;
+  sessionKey: string;
+  tool: string;
+  summary: string;
+  cwd: string;
+  createdAt: number;
+  status: "pending" | "allow" | "deny" | "expired";
+  decidedAt: number | null;
+  note: string | null;
+}
+
+export interface RelayItem {
+  handoffId: string;
+  pairId: string;
+  direction: "coder_to_supervisor" | "supervisor_to_coder";
+  fromKey: string;
+  fromTitle: string;
+  toKey: string;
+  toTitle: string;
+  text: string;
+  rounds: number;
+  pingPong: boolean;
+  createdAt: number;
+  status: "pending" | "sent";
+}
+
 export interface HubState {
   sessions: SessionInfo[];
   warnings: string[];
@@ -65,6 +92,8 @@ export interface HubState {
   attention: AttentionItem[];
   usage: UsageSummary;
   config: { ntfyConfigured: boolean; title: string };
+  approvals: ApprovalRow[];
+  relay: RelayItem[];
 }
 
 export const UNASSIGNED = "__unassigned__";
@@ -111,6 +140,19 @@ export const dismissAttention = (key: string, marker: string) =>
   api<void>(`/api/attention/${encodeURIComponent(key)}/${encodeURIComponent(marker)}/dismiss`, {
     method: "POST",
   });
+
+export const decideApproval = (id: string, decision: "allow" | "deny", note?: string) =>
+  api<{ ok: boolean }>(`/api/approvals/${encodeURIComponent(id)}/decide`, {
+    method: "POST", body: JSON.stringify({ decision, note }),
+  });
+export const copyHandoff = (id: string) =>
+  api<{ ok: boolean; text: string; error?: string }>(`/api/relay/handoffs/${encodeURIComponent(id)}/copy`, { method: "POST" });
+export const markHandoffSent = (id: string) =>
+  api<void>(`/api/relay/handoffs/${encodeURIComponent(id)}/sent`, { method: "POST" });
+export const createRelayPair = (body: { coderKey: string; supervisorKey: string; template?: string; gitDiff?: boolean }) =>
+  api<unknown>("/api/relay/pairs", { method: "POST", body: JSON.stringify(body) });
+export const deleteRelayPair = (id: string) =>
+  api<void>(`/api/relay/pairs/${encodeURIComponent(id)}`, { method: "DELETE" });
 
 export interface SocketHandlers {
   onSnapshot: (state: HubState) => void;

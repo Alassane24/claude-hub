@@ -3,8 +3,10 @@ import {
   clearToken, dismissAttention, fetchState, getToken, openSocket, setSessionProject,
   setToken, UNASSIGNED, type HubState,
 } from "./api";
+import { Approvals } from "./Approvals";
 import { Board } from "./Board";
 import { NeedsYou } from "./NeedsYou";
+import { RelayPanel } from "./RelayPanel";
 import { UsageHeader } from "./UsageHeader";
 import { ProjectPage } from "./ProjectPage";
 import { ProjectManager } from "./ProjectManager";
@@ -65,9 +67,9 @@ export function App() {
   }
 
   function applyState(next: HubState) {
-    // Sound when the waiting count rises (new item arrived).
-    if (soundEnabled() && next.attention.length > attnCountRef.current) chime();
-    attnCountRef.current = next.attention.length;
+    const waiting = next.attention.length + next.approvals.length;
+    if (soundEnabled() && waiting > attnCountRef.current) chime();
+    attnCountRef.current = waiting;
     setState(next);
   }
 
@@ -150,6 +152,8 @@ export function App() {
       <aside className="sidebar">
         <h1 className="brand">{state.config.title.toUpperCase()}</h1>
         <NeedsYou items={state.attention} onDismiss={(k, m) => void dismissAttention(k, m).catch(() => {})} />
+        <Approvals approvals={state.approvals} sessions={state.sessions} />
+        <RelayPanel relay={state.relay} sessions={state.sessions} />
         <nav className="proj-nav">
           <div className="sidebar-head">Projects</div>
           <button className={selected === null ? "nav on" : "nav"} onClick={() => setSelected(null)}>All sessions</button>

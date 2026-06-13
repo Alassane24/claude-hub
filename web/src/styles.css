@@ -278,3 +278,24 @@ body {
   .layout { grid-template-columns: 1fr; }
   .sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
 }
+
+/* approvals + relay (Phase 2) */
+.appr { background: var(--card); border: 1px solid var(--border); border-left: 3px solid var(--alert); border-radius: var(--radius-sm); padding: 9px 11px; margin-bottom: 8px; }
+.appr-title { font-weight: 600; font-size: 13px; }
+.appr-tool { color: var(--accent); font-size: 11px; font-family: var(--font-mono); text-transform: uppercase; letter-spacing: 0.08em; }
+.appr-summary { display: block; font-family: var(--font-mono); font-size: 11px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin: 4px 0; }
+.appr-note { width: 100%; background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: 4px; padding: 5px; font-size: 11px; margin-bottom: 6px; }
+.appr-actions { display: flex; gap: 6px; align-items: center; }
+.appr-actions .allow { background: var(--running); color: #06121a; border: none; border-radius: 5px; padding: 5px 12px; font-weight: 700; cursor: pointer; min-height: 30px; }
+.appr-actions .deny { background: transparent; color: var(--alert); border: 1px solid var(--alert); border-radius: 5px; padding: 5px 12px; cursor: pointer; min-height: 30px; }
+.appr-when { color: var(--dim); font-size: 11px; margin-left: auto; font-family: var(--font-mono); }
+
+.handoff { background: var(--card); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius-sm); padding: 9px 11px; margin-bottom: 8px; }
+.handoff.pingpong { border-left-color: var(--needs); }
+.handoff-route { font-size: 12px; font-weight: 600; }
+.handoff-route .pp { color: var(--needs); font-weight: 400; }
+.handoff-text { width: 100%; height: 64px; background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: 4px; font-family: var(--font-mono); font-size: 11px; padding: 5px; margin: 5px 0; resize: vertical; }
+.handoff-actions, .relay-add { display: flex; gap: 6px; flex-wrap: wrap; }
+.handoff-actions button, .relay-add button { background: var(--accent); color: var(--on-primary); border: none; border-radius: 5px; padding: 5px 12px; font-weight: 600; cursor: pointer; min-height: 30px; }
+.relay-add { margin-top: 6px; }
+.relay-add select { background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: 5px; padding: 5px; font-size: 12px; }
