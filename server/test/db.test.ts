@@ -1,0 +1,107 @@
+// server/test/db.test.ts
+import { describe, it, expect } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { openDb } from "../src/db.js";
+
+function tmp(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "hub-db-"));
+}
+
+describe("openDb", () => {
+  it("creates the schema in WAL mode and survives reopen", () => {
+    const dir = tmp();
+    const db = openDb(dir);
+    expect(db.raw.pragma("journal_mode", { simple: true })).toBe("wal");
+    db.setMeta("seeded", "1");
+    db.close();
+    const again = openDb(dir);
+    expect(again.getMeta("seeded")).toBe("1");
+    expect(again.getMeta("missing")).toBeNull();
+    again.close();
+  });
+
+  it("round-trips projects with JSON rule arrays", () => {
+    const db = openDb(tmp());
+    db.insertProject({
+      id: "p1", name: "Comm Coach", color: "#ff6b6b", sortOrder: 1,
+      cwdGlobs: ["A:/Cowork/Projects/communication-coach*"],
+      titleKeywords: ["comm coach"], createdAt: 123,
+    });
+    const all = db.listProjects();
+    expect(all).toHaveLength(1);
+    expect(all[0].cwdGlobs).toEqual(["A:/Cowork/Projects/communication-coach*"]);
+    db.updateProject("p1", { name: "Coach", titleKeywords: ["coach"] });
+    expect(db.listProjects()[0].name).toBe("Coach");
+    expect(db.listProjects()[0].color).toBe("#ff6b6b"); // untouched fields survive
+    db.deleteProject("p1");
+    expect(db.listProjects()).toEqual([]);
+  });
+
+  it("orders projects by sortOrder", () => {
+    const db = openDb(tmp());
+    db.insertProject({ id: "b", name: "B", color: "#fff", sortOrder: 2, cwdGlobs: [], titleKeywords: [], createdAt: 1 });
+    db.insertProject({ id: "a", name: "A", color: "#fff", sortOrder: 1, cwdGlobs: [], titleKeywords: [], createdAt: 1 });
+    expect(db.listProjects().map((p) => p.id)).toEqual(["a", "b"]);
+  });
+
+  it("stores overrides incl. forced-none, and clears by project", () => {
+    const db = openDb(tmp());
+    db.setOverride("s1", "p1");
+    db.setOverride("s2", null); // forced unassigned
+    expect(db.getOverride("s1")).toEqual({ sessionKey: "s1", projectId: "p1" });
+    expect(db.getOverride("s2")).toEqual({ sessionKey: "s2", projectId: null });
+    expect(db.getOverride("nope")).toBeNull();
+    expect(db.listOverrides()).toHaveLength(2);
+    db.clearOverridesForProject("p1");
+    expect(db.getOverride("s1")).toBeNull();
+    db.deleteOverride("s2");
+    expect(db.listOverrides()).toEqual([]);
+  });
+
+  it("round-trips transcript state with bigint-safe ino", () => {
+    const db = openDb(tmp());
+    db.saveTranscriptState({
+      key: "cli-a", filePath: "C:\\x\\cli-a.jsonl", offset: 4096,
+      ino: "12345678901234567890", birthtimeMs: 111.5, stateJson: '{"turns":3}',
+    });
+    const row = db.getTranscriptState("cli-a")!;
+    expect(row.ino).toBe("12345678901234567890");
+    expect(row.offset).toBe(4096);
+    db.saveTranscriptState({ key: "cli-a", filePath: "C:\\x\\cli-a.jsonl", offset: 8192, ino: "1", birthtimeMs: 2, stateJson: "{}" });
+    expect(db.getTranscriptState("cli-a")!.offset).toBe(8192); // upsert
+    expect(db.listTranscriptStates()).toHaveLength(1);
+    db.deleteTranscriptState("cli-a");
+    expect(db.getTranscriptState("cli-a")).toBeNull();
+  });
+
+  it("replaces usage days idempotently and deletes per session", () => {
+    const db = openDb(tmp());
+    const t = { input: 10, output: 5, cacheWrite: 1, cacheRead: 100 };
+    db.replaceUsageDay("cli-a", "2026-06-12", t);
+    db.replaceUsageDay("cli-a", "2026-06-12", t); // idempotent, not doubled
+    db.replaceUsageDay("cli-a", "2026-06-11", t);
+    db.replaceUsageDay("cli-b", "2026-06-12", t);
+    const rows = db.listUsageRows();
+    expect(rows).toHaveLength(3);
+    expect(rows.find((r) => r.sessionKey === "cli-a" && r.day === "2026-06-12")!.tokens).toEqual(t);
+    db.deleteUsageForSession("cli-a");
+    expect(db.listUsageRows()).toHaveLength(1);
+  });
+
+  it("tracks attention rows through notify and dismiss", () => {
+    const db = openDb(tmp());
+    expect(db.getAttention("s1", "m1")).toBeNull();
+    db.upsertAttentionFirstSeen("s1", "m1", 1000);
+    db.upsertAttentionFirstSeen("s1", "m1", 2000); // keeps first first_seen
+    let row = db.getAttention("s1", "m1")!;
+    expect(row.firstSeen).toBe(1000);
+    expect(row.notifiedAt).toBeNull();
+    db.markAttentionNotified("s1", "m1", 1500);
+    db.dismissAttention("s1", "m1", 1800);
+    row = db.getAttention("s1", "m1")!;
+    expect(row.notifiedAt).toBe(1500);
+    expect(row.dismissedAt).toBe(1800);
+  });
+});

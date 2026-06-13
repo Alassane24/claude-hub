@@ -1,0 +1,299 @@
+import Database from "better-sqlite3";
+import fs from "node:fs";
+import path from "node:path";
+import type { TokenTotals } from "./types.js";
+
+export interface ProjectRow {
+  id: string;
+  name: string;
+  color: string;
+  sortOrder: number;
+  cwdGlobs: string[];
+  titleKeywords: string[];
+  createdAt: number;
+}
+
+export interface OverrideRow {
+  sessionKey: string;
+  /** null = forced "no project" (distinct from no row = auto-assign). */
+  projectId: string | null;
+}
+
+export interface TranscriptStateRow {
+  key: string;
+  filePath: string;
+  offset: number;
+  /** NTFS file index is a bigint — stored as string to survive JSON/SQLite. */
+  ino: string;
+  birthtimeMs: number;
+  stateJson: string;
+}
+
+export interface UsageRow {
+  sessionKey: string;
+  day: string; // local YYYY-MM-DD
+  tokens: TokenTotals;
+}
+
+export interface AttentionRow {
+  sessionKey: string;
+  marker: string;
+  firstSeen: number;
+  notifiedAt: number | null;
+  dismissedAt: number | null;
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  color TEXT NOT NULL,
+  sort_order INTEGER NOT NULL,
+  cwd_globs TEXT NOT NULL,
+  title_keywords TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_overrides (
+  session_key TEXT PRIMARY KEY,
+  project_id TEXT
+);
+CREATE TABLE IF NOT EXISTS transcript_state (
+  key TEXT PRIMARY KEY,
+  file_path TEXT NOT NULL,
+  offset INTEGER NOT NULL,
+  ino TEXT NOT NULL,
+  birthtime_ms REAL NOT NULL,
+  state_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS usage_daily (
+  session_key TEXT NOT NULL,
+  day TEXT NOT NULL,
+  input INTEGER NOT NULL,
+  output INTEGER NOT NULL,
+  cache_write INTEGER NOT NULL,
+  cache_read INTEGER NOT NULL,
+  PRIMARY KEY (session_key, day)
+);
+CREATE TABLE IF NOT EXISTS attention (
+  session_key TEXT NOT NULL,
+  marker TEXT NOT NULL,
+  first_seen INTEGER NOT NULL,
+  notified_at INTEGER,
+  dismissed_at INTEGER,
+  PRIMARY KEY (session_key, marker)
+);
+`;
+
+function parseJsonArray(v: string): string[] {
+  try {
+    const parsed = JSON.parse(v);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+export class HubDb {
+  /** Escape hatch for tests/pragmas; production code uses the typed methods. */
+  readonly raw: Database.Database;
+
+  constructor(file: string) {
+    this.raw = new Database(file);
+    this.raw.pragma("journal_mode = WAL");
+    this.raw.exec(SCHEMA);
+    const version = this.getMeta("schema_version");
+    if (version === null) this.setMeta("schema_version", "1");
+  }
+
+  close(): void {
+    this.raw.close();
+  }
+
+  // --- meta ---
+  getMeta(key: string): string | null {
+    const row = this.raw.prepare("SELECT value FROM meta WHERE key = ?").get(key) as
+      | { value: string }
+      | undefined;
+    return row?.value ?? null;
+  }
+  setMeta(key: string, value: string): void {
+    this.raw
+      .prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(key, value);
+  }
+
+  // --- projects ---
+  listProjects(): ProjectRow[] {
+    const rows = this.raw
+      .prepare("SELECT * FROM projects ORDER BY sort_order ASC, created_at ASC")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: r.id as string,
+      name: r.name as string,
+      color: r.color as string,
+      sortOrder: r.sort_order as number,
+      cwdGlobs: parseJsonArray(r.cwd_globs as string),
+      titleKeywords: parseJsonArray(r.title_keywords as string),
+      createdAt: r.created_at as number,
+    }));
+  }
+  insertProject(p: ProjectRow): void {
+    this.raw
+      .prepare(
+        "INSERT INTO projects (id, name, color, sort_order, cwd_globs, title_keywords, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(p.id, p.name, p.color, p.sortOrder, JSON.stringify(p.cwdGlobs), JSON.stringify(p.titleKeywords), p.createdAt);
+  }
+  updateProject(
+    id: string,
+    patch: Partial<Pick<ProjectRow, "name" | "color" | "sortOrder" | "cwdGlobs" | "titleKeywords">>,
+  ): boolean {
+    const existing = this.listProjects().find((p) => p.id === id);
+    if (!existing) return false;
+    const merged = { ...existing, ...patch };
+    this.raw
+      .prepare(
+        "UPDATE projects SET name = ?, color = ?, sort_order = ?, cwd_globs = ?, title_keywords = ? WHERE id = ?",
+      )
+      .run(merged.name, merged.color, merged.sortOrder, JSON.stringify(merged.cwdGlobs), JSON.stringify(merged.titleKeywords), id);
+    return true;
+  }
+  deleteProject(id: string): void {
+    this.raw.prepare("DELETE FROM projects WHERE id = ?").run(id);
+  }
+
+  // --- session overrides ---
+  getOverride(sessionKey: string): OverrideRow | null {
+    const row = this.raw
+      .prepare("SELECT session_key, project_id FROM session_overrides WHERE session_key = ?")
+      .get(sessionKey) as { session_key: string; project_id: string | null } | undefined;
+    return row ? { sessionKey: row.session_key, projectId: row.project_id } : null;
+  }
+  listOverrides(): OverrideRow[] {
+    const rows = this.raw
+      .prepare("SELECT session_key, project_id FROM session_overrides")
+      .all() as Array<{ session_key: string; project_id: string | null }>;
+    return rows.map((r) => ({ sessionKey: r.session_key, projectId: r.project_id }));
+  }
+  setOverride(sessionKey: string, projectId: string | null): void {
+    this.raw
+      .prepare(
+        "INSERT INTO session_overrides (session_key, project_id) VALUES (?, ?) ON CONFLICT(session_key) DO UPDATE SET project_id = excluded.project_id",
+      )
+      .run(sessionKey, projectId);
+  }
+  deleteOverride(sessionKey: string): void {
+    this.raw.prepare("DELETE FROM session_overrides WHERE session_key = ?").run(sessionKey);
+  }
+  clearOverridesForProject(projectId: string): void {
+    this.raw.prepare("DELETE FROM session_overrides WHERE project_id = ?").run(projectId);
+  }
+
+  // --- transcript parse state ---
+  getTranscriptState(key: string): TranscriptStateRow | null {
+    const r = this.raw.prepare("SELECT * FROM transcript_state WHERE key = ?").get(key) as
+      | Record<string, unknown>
+      | undefined;
+    return r ? this.stateRow(r) : null;
+  }
+  listTranscriptStates(): TranscriptStateRow[] {
+    const rows = this.raw.prepare("SELECT * FROM transcript_state").all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.stateRow(r));
+  }
+  private stateRow(r: Record<string, unknown>): TranscriptStateRow {
+    return {
+      key: r.key as string,
+      filePath: r.file_path as string,
+      offset: r.offset as number,
+      ino: r.ino as string,
+      birthtimeMs: r.birthtime_ms as number,
+      stateJson: r.state_json as string,
+    };
+  }
+  saveTranscriptState(row: TranscriptStateRow): void {
+    this.raw
+      .prepare(
+        `INSERT INTO transcript_state (key, file_path, offset, ino, birthtime_ms, state_json)
+         VALUES (@key, @filePath, @offset, @ino, @birthtimeMs, @stateJson)
+         ON CONFLICT(key) DO UPDATE SET file_path = excluded.file_path, offset = excluded.offset,
+           ino = excluded.ino, birthtime_ms = excluded.birthtime_ms, state_json = excluded.state_json`,
+      )
+      .run(row);
+  }
+  deleteTranscriptState(key: string): void {
+    this.raw.prepare("DELETE FROM transcript_state WHERE key = ?").run(key);
+  }
+
+  // --- usage rollups ---
+  replaceUsageDay(sessionKey: string, day: string, t: TokenTotals): void {
+    this.raw
+      .prepare(
+        `INSERT INTO usage_daily (session_key, day, input, output, cache_write, cache_read)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_key, day) DO UPDATE SET input = excluded.input, output = excluded.output,
+           cache_write = excluded.cache_write, cache_read = excluded.cache_read`,
+      )
+      .run(sessionKey, day, t.input, t.output, t.cacheWrite, t.cacheRead);
+  }
+  deleteUsageForSession(sessionKey: string): void {
+    this.raw.prepare("DELETE FROM usage_daily WHERE session_key = ?").run(sessionKey);
+  }
+  listUsageRows(): UsageRow[] {
+    const rows = this.raw.prepare("SELECT * FROM usage_daily").all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      sessionKey: r.session_key as string,
+      day: r.day as string,
+      tokens: {
+        input: r.input as number,
+        output: r.output as number,
+        cacheWrite: r.cache_write as number,
+        cacheRead: r.cache_read as number,
+      },
+    }));
+  }
+
+  // --- attention ---
+  getAttention(sessionKey: string, marker: string): AttentionRow | null {
+    const r = this.raw
+      .prepare("SELECT * FROM attention WHERE session_key = ? AND marker = ?")
+      .get(sessionKey, marker) as Record<string, unknown> | undefined;
+    return r
+      ? {
+          sessionKey: r.session_key as string,
+          marker: r.marker as string,
+          firstSeen: r.first_seen as number,
+          notifiedAt: (r.notified_at as number | null) ?? null,
+          dismissedAt: (r.dismissed_at as number | null) ?? null,
+        }
+      : null;
+  }
+  upsertAttentionFirstSeen(sessionKey: string, marker: string, now: number): void {
+    this.raw
+      .prepare(
+        "INSERT INTO attention (session_key, marker, first_seen) VALUES (?, ?, ?) ON CONFLICT(session_key, marker) DO NOTHING",
+      )
+      .run(sessionKey, marker, now);
+  }
+  markAttentionNotified(sessionKey: string, marker: string, now: number): void {
+    this.raw
+      .prepare("UPDATE attention SET notified_at = ? WHERE session_key = ? AND marker = ?")
+      .run(now, sessionKey, marker);
+  }
+  dismissAttention(sessionKey: string, marker: string, now: number): void {
+    this.raw
+      .prepare(
+        `INSERT INTO attention (session_key, marker, first_seen, dismissed_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(session_key, marker) DO UPDATE SET dismissed_at = excluded.dismissed_at`,
+      )
+      .run(sessionKey, marker, now, now);
+  }
+}
+
+export function openDb(dataDir: string): HubDb {
+  fs.mkdirSync(dataDir, { recursive: true });
+  return new HubDb(path.join(dataDir, "hub.db"));
+}
