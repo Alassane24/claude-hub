@@ -39,8 +39,7 @@ export async function computeAttention(
     const existing = opts.db.getAttention(s.key, marker);
     if (existing?.dismissedAt != null) continue; // dismissed this turn — stay hidden
 
-    opts.db.upsertAttentionFirstSeen(s.key, marker, opts.now);
-    const row = opts.db.getAttention(s.key, marker)!;
+    const row = opts.db.upsertAttentionFirstSeen(s.key, marker, opts.now);
     const item: AttentionItem = {
       sessionKey: s.key,
       title: s.title,

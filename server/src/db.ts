@@ -321,12 +321,17 @@ export class HubDb {
         }
       : null;
   }
-  upsertAttentionFirstSeen(sessionKey: string, marker: string, now: number): void {
+  /** Insert-if-absent and return the resolved row. On a fresh insert first_seen
+   *  is `now`; on conflict the existing (earlier) first_seen is preserved
+   *  (DO NOTHING). Returns the row so callers avoid a second getAttention. */
+  upsertAttentionFirstSeen(sessionKey: string, marker: string, now: number): AttentionRow {
     this.raw
       .prepare(
         "INSERT INTO attention (session_key, marker, first_seen) VALUES (?, ?, ?) ON CONFLICT(session_key, marker) DO NOTHING",
       )
       .run(sessionKey, marker, now);
+    // The row is guaranteed to exist after the upsert above.
+    return this.getAttention(sessionKey, marker) as AttentionRow;
   }
   markAttentionNotified(sessionKey: string, marker: string, now: number): void {
     this.raw
