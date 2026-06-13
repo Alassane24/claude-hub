@@ -47,20 +47,27 @@ export async function computeRelay(sessions: SessionInfo[], opts: RelayOptions):
       { from: pair.coderKey, to: pair.supervisorKey, dir: "coder_to_supervisor" },
       { from: pair.supervisorKey, to: pair.coderKey, dir: "supervisor_to_coder" },
     ];
+    // Carry the round count across BOTH legs of this pass: if the coder and the
+    // supervisor each hand off in the same pass, the counter must increment
+    // twice, not overwrite (both legs read the same stale pair.rounds otherwise).
+    let rounds = pair.rounds;
     for (const leg of legs) {
       const sess = byKey.get(leg.from);
       if (!sess || sess.status === "RUNNING") continue; // still working
       const state = opts.getState(leg.from);
       if (!state || state.turns === 0) continue;
       if (deriveWaiting(state)) continue; // question turn -> Needs You, not relay
-      const marker = state.lastAssistantId ?? String(state.lastTimestamp);
-      if (!marker || opts.db.hasHandoffForMarker(pair.id, marker)) continue; // already relayed this turn
+      // Marker = per-turn identity. message.id when present; else timestamp+turn
+      // counter, which is monotonic per session so distinct turns never collide
+      // (plain String(timestamp) could collide for same-ms id-less turns).
+      const marker = state.lastAssistantId ?? `${state.lastTimestamp}:${state.turns}`;
+      if (opts.db.hasHandoffForMarker(pair.id, marker)) continue; // already relayed this turn
 
       const diff = pair.gitDiff ? diffStatOf(sess.cwd) : null;
       const text = composeHandoff({ finalMessage: state.lastAssistantText, template: pair.template, diffStat: diff });
       const id = genId();
       opts.db.insertRelayHandoff({ id, pairId: pair.id, direction: leg.dir, sourceKey: leg.from, marker, text, createdAt: opts.now });
-      const rounds = pair.rounds + 1;
+      rounds += 1;
       opts.db.updateRelayPair(pair.id, { rounds });
       void opts.notify({
         handoffId: id, pairId: pair.id, direction: leg.dir, fromKey: leg.from, fromTitle: titleOf(leg.from),

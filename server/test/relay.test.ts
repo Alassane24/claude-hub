@@ -80,4 +80,15 @@ describe("computeRelay", () => {
     });
     expect(items[0].pingPong).toBe(true);
   });
+
+  it("increments rounds once per leg when both members hand off in one pass (I-1)", async () => {
+    const db = setup();
+    const states = new Map<string, ParseState>([["coder", finished("mc", "coder done")], ["sup", finished("ms", "sup done")]]);
+    let n = 0;
+    const items = await computeRelay([session({ key: "coder" }), session({ key: "sup" })], {
+      db, getState: (k) => states.get(k) ?? null, now: 1, notify: async () => true, genId: () => `h${++n}`,
+    });
+    expect(items).toHaveLength(2); // both directions handed off
+    expect(db.listRelayPairs()[0].rounds).toBe(2); // not 1 — each leg increments
+  });
 });
