@@ -1,6 +1,7 @@
 // server/test/transcript.test.ts
 import { describe, it, expect } from "vitest";
 import { emptyParseState, feed } from "../src/transcript.js";
+import { dayKey, deriveWaiting } from "../src/transcript.js";
 
 const assistant = (tokens: Partial<Record<string, number>>, ts: string, id?: string) =>
   JSON.stringify({
@@ -173,5 +174,140 @@ describe("transcript parser", () => {
     const realPrompt = user("real prompt here", "2026-06-12T09:01:00Z");
     s = feed(s, caveatText + "\n" + realPrompt + "\n");
     expect(s.firstUserText).toBe("real prompt here");
+  });
+});
+
+// Helpers for the new shapes (append near the existing `assistant`/`user` helpers).
+// One content block per line, same id across lines of one response — the real shape.
+const aLine = (
+  id: string,
+  block: Record<string, unknown>,
+  ts: string,
+  tokens: { input?: number; output?: number } = {},
+) =>
+  JSON.stringify({
+    type: "assistant",
+    timestamp: ts,
+    message: {
+      id,
+      model: "claude-fable-5",
+      content: [block],
+      usage: { input_tokens: tokens.input ?? 1, output_tokens: tokens.output ?? 1 },
+    },
+  }) + "\n";
+
+const toolResultLine = (ts: string) =>
+  JSON.stringify({
+    type: "user",
+    timestamp: ts,
+    message: { content: [{ type: "tool_result", tool_use_id: "tu1", content: "ok" }] },
+  }) + "\n";
+
+describe("day buckets", () => {
+  it("buckets by local day and dedupes repeats within a day", () => {
+    let s = emptyParseState();
+    const d1 = "2026-06-11T15:00:00"; // local-time ISO (no Z) keeps the test TZ-independent
+    const d2 = "2026-06-12T15:00:00";
+    s = feed(
+      s,
+      aLine("m1", { type: "text", text: "a" }, d1, { input: 10, output: 5 }) +
+        aLine("m1", { type: "tool_use", id: "tu1", name: "Edit", input: {} }, d1, { input: 10, output: 9 }) +
+        aLine("m2", { type: "text", text: "b" }, d2, { input: 3, output: 2 }),
+    );
+    expect(s.dayTokens[dayKey(Date.parse(d1))]).toEqual({ input: 10, output: 9, cacheWrite: 0, cacheRead: 0 });
+    expect(s.dayTokens[dayKey(Date.parse(d2))]).toEqual({ input: 3, output: 2, cacheWrite: 0, cacheRead: 0 });
+    expect(s.tokens.input).toBe(13); // totals still deduped
+    expect(s.turns).toBe(2);
+  });
+
+  it("moves a contribution when a repeat straddles midnight", () => {
+    let s = emptyParseState();
+    const before = "2026-06-11T23:59:59";
+    const after = "2026-06-12T00:00:01";
+    s = feed(
+      s,
+      aLine("m1", { type: "text", text: "a" }, before, { input: 10, output: 5 }) +
+        aLine("m1", { type: "text", text: "b" }, after, { input: 10, output: 7 }),
+    );
+    const dBefore = dayKey(Date.parse(before));
+    const dAfter = dayKey(Date.parse(after));
+    expect(s.dayTokens[dBefore] ?? { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 }).toEqual({
+      input: 0, output: 0, cacheWrite: 0, cacheRead: 0,
+    });
+    expect(s.dayTokens[dAfter]).toEqual({ input: 10, output: 7, cacheWrite: 0, cacheRead: 0 });
+    expect(s.tokens.output).toBe(7);
+  });
+});
+
+describe("last-event tracking and waiting derivation", () => {
+  it("tracks assistant text across blocks of one message and flags trailing questions", () => {
+    let s = emptyParseState();
+    s = feed(
+      s,
+      aLine("m1", { type: "thinking", thinking: "..." }, "2026-06-12T10:00:00Z") +
+        aLine("m1", { type: "text", text: "Should I use option A" }, "2026-06-12T10:00:01Z") +
+        aLine("m1", { type: "text", text: "or option B?" }, "2026-06-12T10:00:02Z"),
+    );
+    expect(s.lastEventType).toBe("assistant");
+    expect(s.lastAssistantText).toBe("Should I use option A or option B?");
+    expect(deriveWaiting(s)).toEqual({ reason: "question", tool: null });
+  });
+
+  it("question mark inside markdown trailers still counts; plain statements do not", () => {
+    let s1 = emptyParseState();
+    s1 = feed(s1, aLine("m1", { type: "text", text: "Want me to proceed?**" }, "2026-06-12T10:00:00Z"));
+    expect(deriveWaiting(s1)).toEqual({ reason: "question", tool: null });
+    let s2 = emptyParseState();
+    s2 = feed(s2, aLine("m2", { type: "text", text: "All done. Merged to master." }, "2026-06-12T10:00:00Z"));
+    expect(deriveWaiting(s2)).toBeNull();
+  });
+
+  it("dangling tool_use reads as permission; AskUserQuestion reads as question", () => {
+    let s = emptyParseState();
+    s = feed(s, aLine("m1", { type: "tool_use", id: "t1", name: "Edit", input: {} }, "2026-06-12T10:00:00Z"));
+    expect(s.pendingToolUse).toBe("Edit");
+    expect(deriveWaiting(s)).toEqual({ reason: "permission", tool: "Edit" });
+
+    // tool_result (a user line) clears it and shifts lastEventType
+    s = feed(s, toolResultLine("2026-06-12T10:00:01Z"));
+    expect(s.pendingToolUse).toBeNull();
+    expect(s.lastEventType).toBe("user");
+    expect(deriveWaiting(s)).toBeNull();
+
+    let q = emptyParseState();
+    q = feed(q, aLine("m2", { type: "tool_use", id: "t2", name: "AskUserQuestion", input: {} }, "2026-06-12T10:00:00Z"));
+    expect(deriveWaiting(q)).toEqual({ reason: "question", tool: "AskUserQuestion" });
+  });
+
+  it("housekeeping lines never touch lastEventType", () => {
+    let s = emptyParseState();
+    s = feed(
+      s,
+      aLine("m1", { type: "text", text: "Done?" }, "2026-06-12T10:00:00Z") +
+        JSON.stringify({ type: "system", timestamp: "2026-06-12T10:00:01Z" }) + "\n" +
+        JSON.stringify({ type: "queue-operation", timestamp: "2026-06-12T10:00:02Z" }) + "\n" +
+        JSON.stringify({ type: "custom-title" }) + "\n",
+    );
+    expect(s.lastEventType).toBe("assistant");
+    expect(deriveWaiting(s)).toEqual({ reason: "question", tool: null });
+  });
+});
+
+describe("recent turns ring", () => {
+  it("keeps one entry per message id, appending text blocks, capped at 20", () => {
+    let s = emptyParseState();
+    s = feed(
+      s,
+      aLine("m1", { type: "text", text: "first part" }, "2026-06-12T10:00:00Z") +
+        aLine("m1", { type: "text", text: "second part" }, "2026-06-12T10:00:01Z"),
+    );
+    expect(s.recentTurns).toHaveLength(1);
+    expect(s.recentTurns[0].text).toBe("first part second part");
+
+    for (let i = 0; i < 25; i++) {
+      s = feed(s, aLine(`mx${i}`, { type: "text", text: `turn ${i}` }, "2026-06-12T11:00:00Z"));
+    }
+    expect(s.recentTurns).toHaveLength(20);
+    expect(s.recentTurns[19].text).toBe("turn 24");
   });
 });

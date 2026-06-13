@@ -1,5 +1,47 @@
 import { emptyTokens, type TokenTotals } from "./types.js";
 
+/** Local-time day key — his "today", not UTC. */
+export function dayKey(ms: number): string {
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+const LAST_TEXT_CAP = 500;
+const RING_MAX = 20;
+const RING_TEXT_CAP = 200;
+
+export interface RecentTurn {
+  ts: number;
+  text: string;
+}
+
+export interface WaitingSignal {
+  reason: "question" | "permission";
+  tool: string | null;
+}
+
+/** Strip trailing whitespace and markdown trailers (**, _, `, ), ], }, ", ')
+ *  so "proceed?**" still reads as a question. */
+function endsWithQuestion(text: string): boolean {
+  return /\?[\s*_`)\]}"']*$/.test(text);
+}
+
+/** The WAITING heuristic (spec §Attention engine): only meaningful when the
+ *  session is IDLE — the caller (indexer) checks status/archived; this checks
+ *  the transcript-side signal. */
+export function deriveWaiting(state: ParseState): WaitingSignal | null {
+  if (state.lastEventType !== "assistant") return null;
+  if (state.pendingToolUse !== null) {
+    return {
+      reason: state.pendingToolUse === "AskUserQuestion" ? "question" : "permission",
+      tool: state.pendingToolUse,
+    };
+  }
+  if (endsWithQuestion(state.lastAssistantText)) return { reason: "question", tool: null };
+  return null;
+}
+
 export interface ParseState {
   carry: string;
   turns: number;
@@ -20,6 +62,24 @@ export interface ParseState {
    */
   lastAssistantId: string | null;
   lastAssistantUsage: TokenTotals;
+  /** Cumulative tokens per local day (dayKey), same dedupe semantics as
+   *  `tokens`: a repeated message.id REPLACES its prior contribution, even
+   *  across a midnight boundary (subtract from lastAssistantDay, add to the
+   *  repeat line's day). */
+  dayTokens: Record<string, TokenTotals>;
+  lastAssistantDay: string | null;
+  /** Last MESSAGE line type (assistant/user). Housekeeping line types
+   *  (system, attachment, queue-operation, last-prompt, custom-title, mode)
+   *  never touch this — they trail real turns and would corrupt the
+   *  "last event is an assistant message" attention check. */
+  lastEventType: "assistant" | "user" | null;
+  /** Concatenated text blocks of the latest assistant message (cap 500). */
+  lastAssistantText: string;
+  /** Tool name of the latest assistant tool_use block; cleared by any
+   *  subsequent user message line (tool results arrive as type:"user"). */
+  pendingToolUse: string | null;
+  /** One entry per assistant message.id, newest last, max RING_MAX. */
+  recentTurns: RecentTurn[];
 }
 
 export function emptyParseState(): ParseState {
@@ -32,6 +92,12 @@ export function emptyParseState(): ParseState {
     model: null,
     lastAssistantId: null,
     lastAssistantUsage: emptyTokens(),
+    dayTokens: {},
+    lastAssistantDay: null,
+    lastEventType: null,
+    lastAssistantText: "",
+    pendingToolUse: null,
+    recentTurns: [],
   };
 }
 
@@ -40,6 +106,19 @@ export function emptyParseState(): ParseState {
  *  which would otherwise concatenate into the token accumulators forever. */
 function finiteNum(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) ? v : 0;
+}
+
+function bumpDay(map: Record<string, TokenTotals>, day: string, delta: TokenTotals): void {
+  const cur = map[day] ?? { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 };
+  map[day] = {
+    input: cur.input + delta.input,
+    output: cur.output + delta.output,
+    cacheWrite: cur.cacheWrite + delta.cacheWrite,
+    cacheRead: cur.cacheRead + delta.cacheRead,
+  };
+}
+function negate(t: TokenTotals): TokenTotals {
+  return { input: -t.input, output: -t.output, cacheWrite: -t.cacheWrite, cacheRead: -t.cacheRead };
 }
 
 function userText(content: unknown): string | null {
@@ -66,6 +145,10 @@ export function feed(state: ParseState, chunk: string): ParseState {
     ...state,
     tokens: { ...state.tokens },
     lastAssistantUsage: { ...state.lastAssistantUsage },
+    dayTokens: Object.fromEntries(
+      Object.entries(state.dayTokens).map(([d, t]) => [d, { ...t }]),
+    ),
+    recentTurns: state.recentTurns.map((t) => ({ ...t })),
   };
   const text = s.carry + chunk;
   const lines = text.split("\n");
@@ -86,22 +169,28 @@ export function feed(state: ParseState, chunk: string): ParseState {
 
     const message = ev.message as Record<string, unknown> | undefined;
     if (ev.type === "assistant" && message) {
+      const id = typeof message.id === "string" ? message.id : null;
+      const isRepeat = id !== null && id === s.lastAssistantId;
       const usage = message.usage as Record<string, unknown> | undefined;
       if (usage) {
-        const id = typeof message.id === "string" ? message.id : null;
         const next: TokenTotals = {
           input: finiteNum(usage.input_tokens),
           output: finiteNum(usage.output_tokens),
           cacheWrite: finiteNum(usage.cache_creation_input_tokens),
           cacheRead: finiteNum(usage.cache_read_input_tokens),
         };
-        if (id !== null && id === s.lastAssistantId) {
+        // Day attribution: the line's own timestamp, falling back to the max
+        // seen so far. Assistant lines always carry timestamps in practice.
+        const lineDay = dayKey(!Number.isNaN(ts) ? ts : s.lastTimestamp || Date.now());
+        if (isRepeat) {
           // Same response, another content-block line: REPLACE the previous
           // contribution rather than adding it again. No new turn.
           s.tokens.input += next.input - s.lastAssistantUsage.input;
           s.tokens.output += next.output - s.lastAssistantUsage.output;
           s.tokens.cacheWrite += next.cacheWrite - s.lastAssistantUsage.cacheWrite;
           s.tokens.cacheRead += next.cacheRead - s.lastAssistantUsage.cacheRead;
+          if (s.lastAssistantDay !== null) bumpDay(s.dayTokens, s.lastAssistantDay, negate(s.lastAssistantUsage));
+          bumpDay(s.dayTokens, lineDay, next);
         } else {
           // New assistant response (new id, or a line with no id we can't dedup).
           s.turns += 1;
@@ -109,14 +198,42 @@ export function feed(state: ParseState, chunk: string): ParseState {
           s.tokens.output += next.output;
           s.tokens.cacheWrite += next.cacheWrite;
           s.tokens.cacheRead += next.cacheRead;
+          bumpDay(s.dayTokens, lineDay, next);
         }
+        s.lastAssistantDay = lineDay;
         s.lastAssistantId = id;
         s.lastAssistantUsage = next;
       }
       if (typeof message.model === "string") s.model = message.model;
-    } else if (ev.type === "user" && message && s.firstUserText === null) {
-      const candidate = userText(message.content);
-      if (candidate !== null && !isJunkUserText(candidate)) s.firstUserText = candidate;
+
+      // Content blocks: one per line in real transcripts, but iterate defensively.
+      const blocks = Array.isArray(message.content) ? message.content : [];
+      if (!isRepeat) {
+        s.lastAssistantText = "";
+        const tsForRing = !Number.isNaN(ts) ? ts : s.lastTimestamp;
+        s.recentTurns.push({ ts: tsForRing, text: "" });
+        if (s.recentTurns.length > RING_MAX) s.recentTurns.splice(0, s.recentTurns.length - RING_MAX);
+      }
+      for (const b of blocks) {
+        if (!b || typeof b !== "object") continue;
+        const block = b as { type?: string; text?: string; name?: string };
+        if (block.type === "text" && typeof block.text === "string") {
+          const joined = s.lastAssistantText === "" ? block.text : `${s.lastAssistantText} ${block.text}`;
+          s.lastAssistantText = joined.slice(0, LAST_TEXT_CAP);
+          const last = s.recentTurns[s.recentTurns.length - 1];
+          if (last) last.text = s.lastAssistantText.slice(0, RING_TEXT_CAP);
+        } else if (block.type === "tool_use" && typeof block.name === "string") {
+          s.pendingToolUse = block.name;
+        }
+      }
+      s.lastEventType = "assistant";
+    } else if (ev.type === "user" && message) {
+      s.lastEventType = "user";
+      s.pendingToolUse = null; // tool results come back as user lines
+      if (s.firstUserText === null) {
+        const candidate = userText(message.content);
+        if (candidate !== null && !isJunkUserText(candidate)) s.firstUserText = candidate;
+      }
     }
   }
   return s;
