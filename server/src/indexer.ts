@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { readStore, readStoreFile, type CoworkSession } from "./cowork-store.js";
 import { emptyParseState, feed, type ParseState } from "./transcript.js";
-import type { SessionInfo } from "./types.js";
+import type { SessionInfo, TokenTotals } from "./types.js";
 import { emptyTokens } from "./types.js";
 import type { HubDb } from "./db.js";
 
@@ -42,6 +42,20 @@ function safeBigInt(s: string): bigint {
   }
 }
 
+/** Coerce an unknown value to a fully-populated TokenTotals, defaulting any
+ *  non-numeric field to 0. A corrupted or older-shape state_json could otherwise
+ *  carry partial/string day buckets that reach bumpDay() and contaminate the
+ *  accumulators with NaN. */
+function safeTok(v: unknown): TokenTotals {
+  const t = v && typeof v === "object" ? (v as Record<string, unknown>) : {};
+  return {
+    input: typeof t.input === "number" ? t.input : 0,
+    output: typeof t.output === "number" ? t.output : 0,
+    cacheWrite: typeof t.cacheWrite === "number" ? t.cacheWrite : 0,
+    cacheRead: typeof t.cacheRead === "number" ? t.cacheRead : 0,
+  };
+}
+
 /** ParseState is JSON-safe; merge over a fresh state so an older/partial stored
  *  shape never yields undefined fields. */
 function deserializeState(json: string): ParseState {
@@ -49,12 +63,16 @@ function deserializeState(json: string): ParseState {
   try {
     const o = JSON.parse(json) as Partial<ParseState> | null;
     if (!o || typeof o !== "object") return base;
+    const dayTokens: Record<string, TokenTotals> = {};
+    if (o.dayTokens && typeof o.dayTokens === "object") {
+      for (const [day, tok] of Object.entries(o.dayTokens)) dayTokens[day] = safeTok(tok);
+    }
     return {
       ...base,
       ...o,
-      tokens: { ...base.tokens, ...(o.tokens ?? {}) },
-      lastAssistantUsage: { ...base.lastAssistantUsage, ...(o.lastAssistantUsage ?? {}) },
-      dayTokens: o.dayTokens && typeof o.dayTokens === "object" ? o.dayTokens : {},
+      tokens: safeTok(o.tokens),
+      lastAssistantUsage: safeTok(o.lastAssistantUsage),
+      dayTokens,
       recentTurns: Array.isArray(o.recentTurns) ? o.recentTurns : [],
       carry: "", // committed offset excludes pending; carry is always empty at rest
     };
@@ -178,9 +196,27 @@ export class SessionIndex {
     entry.offset = 0;
     entry.state = emptyParseState();
     entry.pending = Buffer.alloc(0);
+    if (!this.db) return;
+    const db = this.db;
     // The old content is gone; its usage rollup is stale. Clear it so the
-    // re-accumulation from the new file is authoritative.
-    this.db?.deleteUsageForSession(key);
+    // re-accumulation from the new file is authoritative. Also persist the zeroed
+    // offset/state immediately: when the recreated file is empty (size 0),
+    // readTranscript returns at the `size === entry.offset` guard before reaching
+    // persistEntry, which would otherwise leave the DB holding the OLD non-zero
+    // offset/state_json and force a redundant reset (+ delete) on every reboot.
+    // The callers set entry.ino/birthtimeMs to the current file before resetEntry,
+    // so these values are already authoritative here.
+    db.transaction(() => {
+      db.deleteUsageForSession(key);
+      db.saveTranscriptState({
+        key,
+        filePath: entry.filePath,
+        offset: 0,
+        ino: entry.ino.toString(),
+        birthtimeMs: entry.birthtimeMs,
+        stateJson: JSON.stringify(entry.state),
+      });
+    });
   }
 
   /** Persist committed offset + parse state + per-day usage for one entry.

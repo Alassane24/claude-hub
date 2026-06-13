@@ -357,6 +357,145 @@ describe("SessionIndex persistence", () => {
     db.close();
   });
 
+  it("resetEntry clears stale usage rows when a transcript file is recreated (with db)", () => {
+    const { storeRoot, projectsRoot, projDir } = fixture();
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-idx-db4-"));
+    const db = openDb(dbDir);
+    const idx = new SessionIndex({ storeRoot, projectsRoot, db, now: () => Date.now() });
+    idx.scan();
+
+    const file = path.join(projDir, "cli-orphan.jsonl");
+    // Original fixture: input 10. Confirm the usage row landed.
+    let rows = db.listUsageRows().filter((r) => r.sessionKey === "cli-orphan");
+    expect(rows.reduce((n, r) => n + r.tokens.input, 0)).toBe(10);
+
+    // Delete + recreate the file so ino/birthtime change → resetEntry fires with a
+    // db present. The new content is a DIFFERENT day so old day rows can't merge by
+    // key — if deleteUsageForSession is omitted, the old 10-input row would survive
+    // alongside the new one (double-count). After the fix only the new file remains.
+    fs.rmSync(file);
+    fs.writeFileSync(file, A(3, 2, "2026-06-13T11:00:00Z"));
+    idx.applyTranscriptChange(file);
+
+    rows = db.listUsageRows().filter((r) => r.sessionKey === "cli-orphan");
+    expect(rows.reduce((n, r) => n + r.tokens.input, 0)).toBe(3); // only the new file
+    expect(rows.reduce((n, r) => n + r.tokens.output, 0)).toBe(2);
+    // The in-memory board reflects the new file too.
+    expect(idx.list().find((s) => s.key === "cli-orphan")!.tokens.input).toBe(3);
+    db.close();
+  });
+
+  it("re-includes pending (partial mid-line) bytes after reboot via the committed offset", () => {
+    const { storeRoot, projectsRoot, projDir } = fixture();
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-idx-db5-"));
+    const file = path.join(projDir, "cli-partial.jsonl");
+
+    // Write a transcript whose LAST line is incomplete (no trailing newline). The
+    // committed offset must stop before this partial line so a later reboot re-reads
+    // it. If persistEntry stored entry.offset directly (dropping - pending.length),
+    // the partial line's bytes would be skipped and its tokens lost forever.
+    const completeLine = A(5, 1, "2026-06-13T07:00:00Z"); // ends with \n
+    const partialLine = JSON.stringify({
+      type: "assistant",
+      timestamp: "2026-06-13T07:01:00Z",
+      message: { model: "claude-fable-5", usage: { input_tokens: 40, output_tokens: 9 } },
+    }); // NO trailing newline → held as pending
+    fs.writeFileSync(file, completeLine + partialLine);
+
+    const db1 = openDb(dbDir);
+    const idx1 = new SessionIndex({ storeRoot, projectsRoot, db: db1, now: () => Date.now() });
+    idx1.scan();
+    // Only the complete line is counted so far; the partial line is pending.
+    expect(idx1.list().find((s) => s.key === "cli-partial")!.tokens.input).toBe(5);
+    db1.close();
+
+    // "reboot": complete the partial line with a newline + append nothing else.
+    fs.appendFileSync(file, "\n");
+
+    const db2 = openDb(dbDir);
+    const idx2 = new SessionIndex({ storeRoot, projectsRoot, db: db2, now: () => Date.now() });
+    idx2.applyTranscriptChange(file);
+    // The previously-partial line is now complete and must be included: 5 + 40.
+    expect(idx2.list().find((s) => s.key === "cli-partial")!.tokens.input).toBe(45);
+    expect(idx2.list().find((s) => s.key === "cli-partial")!.tokens.output).toBe(10);
+    db2.close();
+  });
+
+  it("scan() prunes hydrated ghost transcript_state rows from the DB", () => {
+    const { storeRoot, projectsRoot, projDir } = fixture();
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-idx-db6-"));
+    const db = openDb(dbDir);
+    const idx = new SessionIndex({ storeRoot, projectsRoot, db, now: () => Date.now() });
+    idx.scan();
+    // cli-orphan got a transcript_state row written during the scan.
+    expect(db.getTranscriptState("cli-orphan")).toBeTruthy();
+
+    // Delete the transcript file, then rescan. The ghost-pruning loop must drop the
+    // in-memory entry AND the DB transcript_state row — otherwise the row leaks and
+    // rehydrates every reboot.
+    fs.rmSync(path.join(projDir, "cli-orphan.jsonl"));
+    idx.scan();
+    expect(idx.list().find((s) => s.key === "cli-orphan")).toBeUndefined();
+    expect(db.getTranscriptState("cli-orphan")).toBeNull();
+    db.close();
+  });
+
+  it("syncs the DB to a zeroed state when a recreated file is empty", () => {
+    const { storeRoot, projectsRoot, projDir } = fixture();
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-idx-db7-"));
+    const db = openDb(dbDir);
+    const idx = new SessionIndex({ storeRoot, projectsRoot, db, now: () => Date.now() });
+    idx.scan();
+
+    const file = path.join(projDir, "cli-orphan.jsonl");
+    // The DB starts with a non-zero offset and the fixture's 10/5 state.
+    const before = db.getTranscriptState("cli-orphan")!;
+    expect(before.offset).toBeGreaterThan(0);
+
+    // Recreate the file as EMPTY (ino/birthtime change → resetEntry fires, then
+    // readTranscript returns at `size === entry.offset` before persistEntry). The
+    // DB must already reflect offset 0 / empty state from resetEntry — otherwise it
+    // keeps the stale non-zero offset and re-resets on every reboot.
+    fs.rmSync(file);
+    fs.writeFileSync(file, "");
+    idx.applyTranscriptChange(file);
+
+    const after = db.getTranscriptState("cli-orphan")!;
+    expect(after.offset).toBe(0);
+    expect(JSON.parse(after.stateJson).tokens.input).toBe(0);
+    expect(db.listUsageRows().filter((r) => r.sessionKey === "cli-orphan").length).toBe(0);
+    db.close();
+  });
+
+  it("normalises a corrupted dayTokens bucket on hydrate (no NaN contamination)", () => {
+    const { storeRoot, projectsRoot } = fixture();
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-idx-db8-"));
+    const db1 = openDb(dbDir);
+    const idx1 = new SessionIndex({ storeRoot, projectsRoot, db: db1, now: () => Date.now() });
+    idx1.scan();
+    db1.close();
+
+    // Corrupt the persisted state_json: give one day bucket a non-TokenTotals shape
+    // (string fields). A naive deserialiser would let these reach bumpDay() and
+    // produce NaN that contaminates every subsequent accumulation for the session.
+    const db2 = openDb(dbDir);
+    const row = db2.getTranscriptState("cli-orphan")!;
+    const state = JSON.parse(row.stateJson);
+    state.dayTokens["2026-06-12"] = { input: "oops", output: null };
+    db2.saveTranscriptState({ ...row, stateJson: JSON.stringify(state) });
+    db2.close();
+
+    // Reopen → hydrate must normalise the bad bucket to numeric zeros so the
+    // session's totals stay finite.
+    const db3 = openDb(dbDir);
+    const idx3 = new SessionIndex({ storeRoot, projectsRoot, db: db3, now: () => Date.now() });
+    const st = idx3.getState("cli-orphan")!;
+    const bucket = st.dayTokens["2026-06-12"];
+    expect(bucket).toEqual({ input: 0, output: 0, cacheWrite: 0, cacheRead: 0 });
+    expect(Number.isNaN(bucket.input)).toBe(false);
+    db3.close();
+  });
+
   it("exposes parser state via getState for the attention engine", () => {
     const { storeRoot, projectsRoot } = fixture();
     const idx = new SessionIndex({ storeRoot, projectsRoot, now: () => Date.now() });
