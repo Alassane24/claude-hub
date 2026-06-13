@@ -59,4 +59,16 @@ describe("decideFromHook", () => {
       fetchImpl: fetchSeq({ json: { id: "a1" } }, { json: { status: "expired", note: null } }) });
     expect(out).toBe("");
   });
+
+  it("defers on an unknown/missing status instead of busy-looping (I-1)", async () => {
+    const out = await decideFromHook({ payload: writePayload, env: optIn,
+      fetchImpl: fetchSeq({ json: { id: "a1" } }, { json: { status: "working" } }) });
+    expect(out).toBe("");
+  });
+
+  it("defers on a malformed (null) wait body (M-1)", async () => {
+    const out = await decideFromHook({ payload: writePayload, env: optIn,
+      fetchImpl: fetchSeq({ json: { id: "a1" } }, { json: null }) });
+    expect(out).toBe("");
+  });
 });

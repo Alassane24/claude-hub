@@ -16,6 +16,10 @@ const decisionJson = (decision, reason) =>
  *  "" to DEFER to the normal terminal flow. Every failure path returns "" —
  *  never deny — so a down/compromised hub cannot block the user's work. */
 export async function decideFromHook({ payload, env, fetchImpl, sleep, config, overallMs = 300_000, pollMs = 25_000 }) {
+  // A REAL delay between polls (tests inject a no-op sleep). Without this, a hub
+  // that returns a non-terminal status instantly would busy-loop a core until
+  // the deadline (I-1). Defaults to a 1s setTimeout floor.
+  const doSleep = sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   if ((env.CLAUDE_HUB_REMOTE_APPROVAL || "") !== "1") return ""; // opt-in gate
   const cfg = config || DEFAULT_CONFIG;
   const toolName = payload.tool_name;
@@ -51,10 +55,11 @@ export async function decideFromHook({ payload, env, fetchImpl, sleep, config, o
     } catch {
       return ""; // hub vanished mid-wait -> defer
     }
+    if (!d || typeof d !== "object") return ""; // malformed body -> defer (M-1)
     if (d.status === "allow") return decisionJson("allow", "Approved from phone");
     if (d.status === "deny") return decisionJson("deny", d.note || "Denied from phone");
-    if (d.status === "expired") return "";
-    if (sleep) await sleep(0); // pending -> the server already blocked ~pollMs; loop
+    if (d.status !== "pending") return ""; // expired / unknown -> defer, never spin (I-1)
+    await doSleep(1000); // pending: real floor delay so a fast-returning hub can't busy-loop
   }
   return ""; // overall timeout -> defer
 }
