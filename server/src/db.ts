@@ -480,8 +480,12 @@ export class HubDb {
     return true;
   }
   deleteRelayPair(id: string): void {
-    this.raw.prepare("DELETE FROM relay_pairs WHERE id = ?").run(id);
-    this.raw.prepare("DELETE FROM relay_handoffs WHERE pair_id = ?").run(id);
+    // Atomic: drop the pair and its handoffs as one unit so a crash between the
+    // two can't leave orphan handoffs (the cascade exists to prevent exactly that).
+    this.transaction(() => {
+      this.raw.prepare("DELETE FROM relay_pairs WHERE id = ?").run(id);
+      this.raw.prepare("DELETE FROM relay_handoffs WHERE pair_id = ?").run(id);
+    });
   }
 
   // --- relay handoffs ---
