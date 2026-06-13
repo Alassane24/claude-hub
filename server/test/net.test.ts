@@ -1,6 +1,6 @@
 // server/test/net.test.ts
 import { describe, it, expect } from "vitest";
-import { isTailscaleIp, pickTailscaleIp } from "../src/net.js";
+import { isTailscaleIp, pickTailscaleIp, hubUrlFor } from "../src/net.js";
 
 describe("tailscale detection", () => {
   it("matches the 100.64.0.0/10 CGNAT range only", () => {
@@ -47,5 +47,17 @@ describe("tailscale detection", () => {
       utun3: [{ family: "IPv4", address: "100.69.165.27" }],
     };
     expect(pickTailscaleIp(ifaces as never)).toBe("100.69.165.27");
+  });
+});
+
+describe("hubUrlFor", () => {
+  it("builds the hub URL from a live Tailscale IP", () => {
+    expect(hubUrlFor("100.69.165.27", 8787)).toBe("http://100.69.165.27:8787");
+  });
+
+  it("returns an empty string when the IP is null (Tailscale disconnected)", () => {
+    // Regression: a null IP must clear hub_url, not leave a stale address in the
+    // meta table that ntfy would deep-link to after a Tailscale drop.
+    expect(hubUrlFor(null, 8787)).toBe("");
   });
 });

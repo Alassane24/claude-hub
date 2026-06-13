@@ -15,6 +15,14 @@ function firstIpv4(list: Array<{ family: string; address: string }> | undefined)
   return null;
 }
 
+/** The hub_url meta value for a given Tailscale IP. A null IP (Tailscale fully
+ *  disconnected) maps to "" so any consumer reading hub_url — e.g. the ntfy
+ *  deep-link in server.ts, read live per push — gets a cleared value instead of
+ *  a stale, unreachable address. pushNtfy treats "" as "no Click header". */
+export function hubUrlFor(ip: string | null, port: number): string {
+  return ip ? `http://${ip}:${port}` : "";
+}
+
 export function pickTailscaleIp(ifaces: IfaceMap = os.networkInterfaces() as IfaceMap): string | null {
   // Prefer an interface whose NAME identifies it as Tailscale (e.g. "Tailscale"
   // on Windows, "tailscale0" on Linux). The CGNAT range 100.64.0.0/10 is shared
