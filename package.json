@@ -12,13 +12,17 @@
     "serve": "npm run build:web && npm start"
   },
   "dependencies": {
+    "better-sqlite3": "^12.10.0",
     "chokidar": "^3.6.0",
     "express": "^4.19.2",
+    "picomatch": "^4.0.4",
     "ws": "^8.18.0"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
     "@types/express": "^4.17.21",
     "@types/node": "^24.0.0",
+    "@types/picomatch": "^4.0.3",
     "@types/supertest": "^6.0.2",
     "@types/ws": "^8.5.10",
     "supertest": "^7.0.0",
