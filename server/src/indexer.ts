@@ -4,32 +4,25 @@ import { readStore, type CoworkSession } from "./cowork-store.js";
 import { emptyParseState, feed, type ParseState } from "./transcript.js";
 import type { SessionInfo } from "./types.js";
 import { emptyTokens } from "./types.js";
+import type { HubDb } from "./db.js";
 
 /** A session is RUNNING if its last activity is within this window, else IDLE. */
 const RUNNING_WINDOW_MS = 120_000;
-/** Tail-read deltas in chunks of at most this many bytes so a huge first scan
- *  (or a giant delta) never allocates the whole region in one Buffer. 4 MiB. */
+/** Tail-read deltas in chunks of at most this many bytes. 4 MiB. */
 const READ_CHUNK_BYTES = 4 * 1024 * 1024;
 /** Title is the firstUserText truncated to this many chars on CLI-only cards. */
 const TITLE_MAX_CHARS = 60;
 
 interface TranscriptEntry {
   filePath: string;
+  /** Raw byte read position (INCLUDES bytes currently held in `pending`). */
   offset: number;
   state: ParseState;
   mtimeMs: number;
-  /** Identity of the underlying file: birthtime + NTFS/inode file index. If
-   *  either changes, the file was recreated (not appended) — reset offset/state
-   *  even when the new size is >= the old offset. birthtime alone is unreliable
-   *  on Windows because NTFS "file system tunneling" preserves the creation time
-   *  when a file is deleted and recreated at the same path within ~15s; the file
-   *  index (ino, read with bigint precision) still changes, so we track both. */
   birthtimeMs: number;
   ino: bigint;
-  /** Unconsumed trailing bytes from the last read (a line not yet \n-terminated,
-   *  possibly splitting a multibyte UTF-8 char). Kept as BYTES, never decoded
-   *  until a complete line is available, so a char split across two reads stays
-   *  intact. */
+  /** Unconsumed trailing bytes (a line not yet \n-terminated). Kept as BYTES so
+   *  a multibyte char split across reads stays intact. */
   pending: Buffer;
 }
 
@@ -37,17 +30,72 @@ export interface IndexOptions {
   storeRoot: string;
   projectsRoot: string;
   now?: () => number;
+  /** When present, parse offsets + per-day usage persist across reboots. */
+  db?: HubDb;
+}
+
+function safeBigInt(s: string): bigint {
+  try {
+    return BigInt(s);
+  } catch {
+    return 0n;
+  }
+}
+
+/** ParseState is JSON-safe; merge over a fresh state so an older/partial stored
+ *  shape never yields undefined fields. */
+function deserializeState(json: string): ParseState {
+  const base = emptyParseState();
+  try {
+    const o = JSON.parse(json) as Partial<ParseState> | null;
+    if (!o || typeof o !== "object") return base;
+    return {
+      ...base,
+      ...o,
+      tokens: { ...base.tokens, ...(o.tokens ?? {}) },
+      lastAssistantUsage: { ...base.lastAssistantUsage, ...(o.lastAssistantUsage ?? {}) },
+      dayTokens: o.dayTokens && typeof o.dayTokens === "object" ? o.dayTokens : {},
+      recentTurns: Array.isArray(o.recentTurns) ? o.recentTurns : [],
+      carry: "", // committed offset excludes pending; carry is always empty at rest
+    };
+  } catch {
+    return base;
+  }
 }
 
 export class SessionIndex {
-  private opts: Required<IndexOptions>;
+  private storeRoot: string;
+  private projectsRoot: string;
+  private now: () => number;
+  private db?: HubDb;
   private transcripts = new Map<string, TranscriptEntry>(); // key = cliSessionId
   private storeSessions: CoworkSession[] = [];
   private listeners: Array<() => void> = [];
   warnings: string[] = [];
 
   constructor(opts: IndexOptions) {
-    this.opts = { now: () => Date.now(), ...opts };
+    this.storeRoot = opts.storeRoot;
+    this.projectsRoot = opts.projectsRoot;
+    this.now = opts.now ?? (() => Date.now());
+    this.db = opts.db;
+    this.hydrate();
+  }
+
+  /** Restore in-memory entries from persisted parse state so the first scan tails
+   *  only new bytes instead of re-reading every transcript from offset 0. */
+  private hydrate(): void {
+    if (!this.db) return;
+    for (const row of this.db.listTranscriptStates()) {
+      this.transcripts.set(row.key, {
+        filePath: row.filePath,
+        offset: row.offset,
+        state: deserializeState(row.stateJson),
+        mtimeMs: 0,
+        birthtimeMs: row.birthtimeMs,
+        ino: safeBigInt(row.ino),
+        pending: Buffer.alloc(0),
+      });
+    }
   }
 
   onUpdate(cb: () => void): void {
@@ -58,20 +106,26 @@ export class SessionIndex {
     for (const cb of this.listeners) cb();
   }
 
+  /** Parser state for a session, for the attention engine. */
+  getState(key: string): ParseState | null {
+    return this.transcripts.get(key)?.state ?? null;
+  }
+
   scan(): void {
-    const { sessions, warnings } = readStore(this.opts.storeRoot);
+    const { sessions, warnings } = readStore(this.storeRoot);
     this.storeSessions = sessions;
     this.warnings = warnings;
 
     let projDirs: string[] = [];
     try {
       projDirs = fs
-        .readdirSync(this.opts.projectsRoot, { withFileTypes: true })
+        .readdirSync(this.projectsRoot, { withFileTypes: true })
         .filter((d) => d.isDirectory())
-        .map((d) => path.join(this.opts.projectsRoot, d.name));
+        .map((d) => path.join(this.projectsRoot, d.name));
     } catch {
       /* projects root missing — empty index */
     }
+    const seen = new Set<string>();
     for (const dir of projDirs) {
       let files: string[] = [];
       try {
@@ -79,28 +133,59 @@ export class SessionIndex {
       } catch {
         continue;
       }
-      for (const f of files) this.readTranscript(path.join(dir, f));
+      for (const f of files) {
+        seen.add(path.basename(f, ".jsonl"));
+        this.readTranscript(path.join(dir, f));
+      }
+    }
+    // Prune hydrated ghosts: persisted entries whose transcript no longer exists.
+    // Drop them from the board and from transcript_state; usage history (a
+    // separate table) is intentionally retained.
+    for (const [key, entry] of [...this.transcripts]) {
+      if (!seen.has(key) && !fs.existsSync(entry.filePath)) {
+        this.transcripts.delete(key);
+        this.db?.deleteTranscriptState(key);
+      }
     }
     this.emit();
   }
 
-  /** Tail-read a transcript from its stored offset (0 if new). */
   applyTranscriptChange(filePath: string): void {
     this.readTranscript(filePath);
     this.emit();
   }
 
   applyStoreChange(): void {
-    const { sessions, warnings } = readStore(this.opts.storeRoot);
+    const { sessions, warnings } = readStore(this.storeRoot);
     this.storeSessions = sessions;
     this.warnings = warnings;
     this.emit();
   }
 
-  private resetEntry(entry: TranscriptEntry): void {
+  private resetEntry(entry: TranscriptEntry, key: string): void {
     entry.offset = 0;
     entry.state = emptyParseState();
     entry.pending = Buffer.alloc(0);
+    // The old content is gone; its usage rollup is stale. Clear it so the
+    // re-accumulation from the new file is authoritative.
+    this.db?.deleteUsageForSession(key);
+  }
+
+  /** Persist committed offset + parse state + per-day usage for one entry. */
+  private persistEntry(key: string, entry: TranscriptEntry): void {
+    if (!this.db) return;
+    const committed = entry.offset - entry.pending.length;
+    this.db.saveTranscriptState({
+      key,
+      filePath: entry.filePath,
+      offset: committed,
+      ino: entry.ino.toString(),
+      birthtimeMs: entry.birthtimeMs,
+      stateJson: JSON.stringify(entry.state),
+    });
+    for (const [day, tok] of Object.entries(entry.state.dayTokens)) {
+      this.db.replaceUsageDay(key, day, tok);
+    }
   }
 
   private readTranscript(filePath: string): void {
@@ -120,10 +205,8 @@ export class SessionIndex {
       this.transcripts.set(key, entry);
     } else if (entry.filePath !== filePath) {
       // Same filename stem under two project dirs (a session resumed from a
-      // different cwd). Reading the second file from the first file's offset
-      // would feed garbage mid-line and merge two transcripts. If the existing
-      // path still exists, keep it and warn; otherwise the old file is gone, so
-      // adopt the new path and reset.
+      // different cwd). Reading the second from the first's offset would merge
+      // two transcripts. Keep the existing path if it still exists; else adopt.
       if (fs.existsSync(entry.filePath)) {
         this.warnings.push(
           `duplicate transcript stem "${key}": keeping ${entry.filePath}, skipping ${filePath}`,
@@ -131,16 +214,12 @@ export class SessionIndex {
         return;
       }
       entry.filePath = filePath;
-      this.resetEntry(entry);
+      this.resetEntry(entry, key);
     }
     let stat: fs.BigIntStats;
     try {
       stat = fs.statSync(filePath, { bigint: true });
     } catch {
-      // ENOENT: a debounced change can fire just after an unlink. If we only
-      // just created this entry, drop it so we don't leave an empty ghost
-      // (the unlink handler already removed the real one). For a pre-existing
-      // entry, keep what we had — a transient stat race shouldn't lose state.
       if (isNewEntry) this.transcripts.delete(key);
       return;
     }
@@ -151,33 +230,27 @@ export class SessionIndex {
       entry.ino = stat.ino;
       entry.birthtimeMs = birthtimeMs;
     } else if (stat.ino !== entry.ino || birthtimeMs !== entry.birthtimeMs) {
-      // File was recreated (atomic replace / restore / delete+recreate), not
-      // appended — its content is unrelated to our accumulated state even if
-      // size grew. ino catches same-path recreates that tunnel birthtime.
+      // File recreated (atomic replace / restore), not appended.
       entry.ino = stat.ino;
       entry.birthtimeMs = birthtimeMs;
-      this.resetEntry(entry);
+      this.resetEntry(entry, key);
     }
     if (size < entry.offset) {
-      // file shrank (rotated/rewritten) — start over
-      this.resetEntry(entry);
+      this.resetEntry(entry, key);
     }
     if (size === entry.offset) return;
 
     let fd: number | undefined;
+    let advanced = false;
     try {
       fd = fs.openSync(filePath, "r");
-      // Read the delta in bounded chunks so we never alloc the whole region.
       const chunk = Buffer.alloc(READ_CHUNK_BYTES);
       while (entry.offset < size) {
         const want = Math.min(READ_CHUNK_BYTES, size - entry.offset);
         const got = fs.readSync(fd, chunk, 0, want, entry.offset);
         if (got <= 0) break;
         entry.offset += got;
-        // Join leftover bytes with the fresh ones and split at the LAST newline
-        // byte. Only the complete-line prefix is decoded (so a multibyte char
-        // split across the boundary is never half-decoded into U+FFFD); the
-        // remainder is carried forward as raw bytes.
+        advanced = true;
         const combined =
           entry.pending.length > 0
             ? Buffer.concat([entry.pending, chunk.subarray(0, got)])
@@ -192,28 +265,27 @@ export class SessionIndex {
         entry.state = feed(entry.state, completeLines);
       }
     } catch {
-      return; // open/read raced a delete (ENOENT), AV lock (EPERM/EBUSY),
-      // or fd exhaustion (EMFILE) — keep what we had, never crash the watcher
+      return; // ENOENT/EPERM/EBUSY/EMFILE — keep what we had, never crash
     } finally {
       if (fd !== undefined) fs.closeSync(fd);
     }
+    if (advanced) this.persistEntry(key, entry);
   }
 
-  /** A transcript file was deleted — drop its entry so the ghost session
-   *  disappears from the board. Tolerant of being called for an unknown stem. */
+  /** A transcript file was deleted — drop its board entry + persisted parse
+   *  state. Usage history (separate table) is retained. */
   removeTranscript(filePath: string): void {
     const key = path.basename(filePath, ".jsonl");
     const entry = this.transcripts.get(key);
-    // Only remove if this is the path we were tracking (a duplicate-stem file
-    // being deleted must not evict the entry we actually own).
     if (entry && entry.filePath === filePath) {
       this.transcripts.delete(key);
+      this.db?.deleteTranscriptState(key);
       this.emit();
     }
   }
 
   list(): SessionInfo[] {
-    const now = this.opts.now();
+    const now = this.now();
     const byCli = new Map(
       this.storeSessions.filter((s) => s.cliSessionId).map((s) => [s.cliSessionId as string, s]),
     );
@@ -244,7 +316,6 @@ export class SessionIndex {
       });
     }
 
-    // store sessions whose transcript file wasn't found
     for (const s of this.storeSessions) {
       if (s.cliSessionId && claimed.has(s.cliSessionId)) continue;
       const last = s.lastActivityAt ?? 0;

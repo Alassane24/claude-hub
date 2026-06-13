@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { SessionIndex } from "../src/indexer.js";
+import { openDb } from "../src/db.js";
 
 const A = (input: number, output: number, ts: string) =>
   JSON.stringify({
@@ -292,5 +293,75 @@ describe("SessionIndex", () => {
     expect(nullcli.turns).toBe(0);
     expect(nullcli.tokens).toEqual({ input: 0, output: 0, cacheWrite: 0, cacheRead: 0 });
     expect(nullcli.status).toBe("IDLE"); // 01:00 is far in the past
+  });
+});
+
+describe("SessionIndex persistence", () => {
+  it("persists parse state so a reopened index has sessions before scanning", () => {
+    const { storeRoot, projectsRoot } = fixture();
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-idx-db-"));
+    const db1 = openDb(dbDir);
+    const idx1 = new SessionIndex({ storeRoot, projectsRoot, db: db1, now: () => Date.parse("2026-06-12T12:00:00Z") });
+    idx1.scan();
+    const before = idx1.list().find((s) => s.key === "cli-aaa")!;
+    db1.close();
+
+    // "reboot": a fresh index over the SAME db hydrates from persisted state.
+    const db2 = openDb(dbDir);
+    const idx2 = new SessionIndex({ storeRoot, projectsRoot, db: db2, now: () => Date.parse("2026-06-12T12:00:00Z") });
+    // BEFORE any scan(), the persisted session is already present.
+    const restored = idx2.list().find((s) => s.key === "cli-aaa");
+    expect(restored).toBeTruthy();
+    expect(restored!.tokens.input).toBe(before.tokens.input);
+    db2.close();
+  });
+
+  it("after reboot, applyTranscriptChange tails only the new bytes", () => {
+    const { storeRoot, projectsRoot, projDir } = fixture();
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-idx-db2-"));
+    const db1 = openDb(dbDir);
+    const idx1 = new SessionIndex({ storeRoot, projectsRoot, db: db1, now: () => Date.now() });
+    idx1.scan();
+    const start = idx1.list().find((s) => s.key === "cli-aaa")!.tokens.input; // 100
+    db1.close();
+
+    const file = path.join(projDir, "cli-aaa.jsonl");
+    fs.appendFileSync(file, A(7, 3, "2026-06-12T10:05:00Z"));
+
+    const db2 = openDb(dbDir);
+    const idx2 = new SessionIndex({ storeRoot, projectsRoot, db: db2, now: () => Date.now() });
+    idx2.applyTranscriptChange(file);
+    const after = idx2.list().find((s) => s.key === "cli-aaa")!.tokens.input;
+    expect(after).toBe(start + 7); // delta only, not 207+100 double-read
+    db2.close();
+  });
+
+  it("writes per-day usage rows that survive transcript deletion", () => {
+    const { storeRoot, projectsRoot, projDir } = fixture();
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-idx-db3-"));
+    const db = openDb(dbDir);
+    const idx = new SessionIndex({ storeRoot, projectsRoot, db, now: () => Date.now() });
+    idx.scan();
+    // cli-orphan is CLI-only (no store join), so removing its transcript truly
+    // removes it from the board — unlike cli-aaa, which a store row re-surfaces.
+    const rows = db.listUsageRows().filter((r) => r.sessionKey === "cli-orphan");
+    expect(rows.length).toBeGreaterThan(0);
+    const total = rows.reduce((n, r) => n + r.tokens.input, 0);
+    expect(total).toBe(10);
+
+    // delete the transcript: board entry goes, usage history stays
+    fs.rmSync(path.join(projDir, "cli-orphan.jsonl"));
+    idx.removeTranscript(path.join(projDir, "cli-orphan.jsonl"));
+    expect(idx.list().find((s) => s.key === "cli-orphan")).toBeUndefined();
+    expect(db.listUsageRows().filter((r) => r.sessionKey === "cli-orphan").length).toBeGreaterThan(0);
+    db.close();
+  });
+
+  it("exposes parser state via getState for the attention engine", () => {
+    const { storeRoot, projectsRoot } = fixture();
+    const idx = new SessionIndex({ storeRoot, projectsRoot, now: () => Date.now() });
+    idx.scan();
+    expect(idx.getState("cli-aaa")).toBeTruthy();
+    expect(idx.getState("nope")).toBeNull();
   });
 });
