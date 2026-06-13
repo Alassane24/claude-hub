@@ -1,119 +1,88 @@
-// web/src/App.tsx
-import { useEffect, useRef, useState } from "react";
-import { clearToken, fetchSessions, getToken, openSocket, setToken, type SessionInfo } from "./api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  clearToken, dismissAttention, fetchState, getToken, openSocket, setSessionProject,
+  setToken, UNASSIGNED, type HubState,
+} from "./api";
 import { Board } from "./Board";
+import { NeedsYou } from "./NeedsYou";
+import { UsageHeader } from "./UsageHeader";
+import { ProjectPage } from "./ProjectPage";
+import { ProjectManager } from "./ProjectManager";
+import { chime, setSoundEnabled, soundEnabled } from "./sound";
 
-/** Delay before a reconnect attempt after a close or transient failure. */
 const RECONNECT_DELAY_MS = 3000;
-/** If no WS frame (snapshot OR 60s heartbeat) arrives within this window, the
- *  stream is presumed half-open (Tailscale sleep/wake) — close it so the
- *  reconnect path runs. The server heartbeats every 60s, so 120s is two misses. */
 const WATCHDOG_MS = 120_000;
-/** Re-render cadence so relative times and "ACTIVE NOW" stay honest between
- *  snapshots (the server also rebroadcasts on status flips). */
 const TICK_MS = 30_000;
 
 export function App() {
   const [authed, setAuthed] = useState<boolean | null>(null);
-  const [sessions, setSessions] = useState<SessionInfo[]>([]);
-  const [warnings, setWarnings] = useState<string[]>([]);
+  const [state, setState] = useState<HubState | null>(null);
   const [showArchived, setShowArchived] = useState(false);
+  const [selected, setSelected] = useState<string | null>(null); // null=all, UNASSIGNED, or project id
+  const [managing, setManaging] = useState(false);
+  const [sound, setSound] = useState(soundEnabled());
   const [input, setInput] = useState("");
-  // Heartbeat tick: a counter we bump every TICK_MS purely to force a re-render
-  // so Board recomputes relative times.
   const [, setTick] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
   const retryRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Generation counter: every connect() bumps it. Async callbacks (fetch
-  // resolution, reconnect timer) capture their generation and no-op if a newer
-  // connect() has since superseded them, so we never resurrect a stale socket.
   const genRef = useRef(0);
+  const attnCountRef = useRef(0);
 
-  function clearRetry(): void {
-    if (retryRef.current) {
-      clearTimeout(retryRef.current);
-      retryRef.current = null;
-    }
+  function clearRetry() {
+    if (retryRef.current) { clearTimeout(retryRef.current); retryRef.current = null; }
   }
-
-  function clearWatchdog(): void {
-    if (watchdogRef.current) {
-      clearTimeout(watchdogRef.current);
-      watchdogRef.current = null;
-    }
+  function clearWatchdog() {
+    if (watchdogRef.current) { clearTimeout(watchdogRef.current); watchdogRef.current = null; }
   }
-
-  // Close a socket we are intentionally replacing/tearing down. Detaching
-  // onclose first is critical: the live reconnect handler reschedules connect()
-  // on *any* close, so without this an intentional close would seed a perpetual
-  // close → connect → close loop.
-  function closeSocket(ws: WebSocket | null): void {
+  function closeSocket(ws: WebSocket | null) {
     if (!ws) return;
-    ws.onclose = null;
-    ws.onmessage = null;
-    ws.close();
+    ws.onclose = null; ws.onmessage = null; ws.close();
   }
-
-  // Schedule a single reconnect. Dedup: if a retry is already pending we leave
-  // it alone instead of stacking parallel chains (a double-submitted gate or a
-  // close racing a failed fetch must not multiply retry loops).
-  function scheduleReconnect(gen: number): void {
+  function scheduleReconnect(gen: number) {
     if (retryRef.current) return;
     retryRef.current = setTimeout(() => {
       retryRef.current = null;
       if (gen === genRef.current && getToken()) void connect();
     }, RECONNECT_DELAY_MS);
   }
-
-  function armWatchdog(gen: number): void {
+  function armWatchdog(gen: number) {
     clearWatchdog();
     watchdogRef.current = setTimeout(() => {
       if (gen !== genRef.current) return;
-      // No frame in WATCHDOG_MS — assume the stream is dead and force a close,
-      // which triggers onclose -> scheduleReconnect.
-      const ws = wsRef.current;
-      if (ws) ws.close();
+      wsRef.current?.close();
     }, WATCHDOG_MS);
   }
 
+  function applyState(next: HubState) {
+    // Sound when the waiting count rises (new item arrived).
+    if (soundEnabled() && next.attention.length > attnCountRef.current) chime();
+    attnCountRef.current = next.attention.length;
+    setState(next);
+  }
+
   async function connect(): Promise<void> {
-    const gen = ++genRef.current; // invalidate any older in-flight callbacks
+    const gen = ++genRef.current;
     clearRetry();
     try {
-      const data = await fetchSessions();
-      if (gen !== genRef.current) return; // a newer connect() superseded us
-      setSessions(data.sessions);
-      setWarnings(data.warnings ?? []);
+      const data = await fetchState();
+      if (gen !== genRef.current) return;
+      applyState(data);
       setAuthed(true);
       closeSocket(wsRef.current);
       const ws = openSocket({
-        onSnapshot: (s, w) => {
-          if (gen !== genRef.current) return;
-          setSessions(s);
-          setWarnings(w);
-        },
-        onAnyMessage: () => {
-          if (gen === genRef.current) armWatchdog(gen); // reset on every frame
-        },
+        onSnapshot: (s) => { if (gen === genRef.current) applyState(s); },
+        onAnyMessage: () => { if (gen === genRef.current) armWatchdog(gen); },
       });
-      ws.onclose = () => {
-        if (gen === genRef.current) scheduleReconnect(gen);
-      };
+      ws.onclose = () => { if (gen === genRef.current) scheduleReconnect(gen); };
       wsRef.current = ws;
       armWatchdog(gen);
     } catch (err) {
       if (gen !== genRef.current) return;
-      // Only a real 401 means the token is bad — wipe it and show the gate.
-      // Network drops / server restarts (TypeError, "api error <status>") must
-      // NOT log the user out; keep the token and retry.
       if (err instanceof Error && err.message === "unauthorized") {
-        clearToken();
-        setAuthed(false);
-        return;
+        clearToken(); setAuthed(false); return;
       }
-      // Transient failure: leave auth state untouched and retry shortly.
       scheduleReconnect(gen);
     }
   }
@@ -122,22 +91,23 @@ export function App() {
     if (getToken()) void connect();
     else setAuthed(false);
     return () => {
-      // Invalidate every pending async callback, then tear down all timers and
-      // the socket so nothing fires post-unmount.
-      genRef.current++;
-      clearRetry();
-      clearWatchdog();
-      closeSocket(wsRef.current);
+      genRef.current++; clearRetry(); clearWatchdog(); closeSocket(wsRef.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Periodic re-render so relativeTime() / "ACTIVE NOW" stay current between
-  // snapshots. Cleaned up on unmount.
   useEffect(() => {
     const id = setInterval(() => setTick((t) => t + 1), TICK_MS);
     return () => clearInterval(id);
   }, []);
+
+  const filteredSessions = useMemo(() => {
+    if (!state) return [];
+    if (selected === null) return state.sessions;
+    // selected is a project id or UNASSIGNED; an unassigned session has a null/
+    // missing assignment, which we normalize to UNASSIGNED for the comparison.
+    return state.sessions.filter((s) => (state.assignments[s.key] ?? UNASSIGNED) === selected);
+  }, [state, selected]);
 
   if (authed === null) return <div className="gate">connecting…</div>;
 
@@ -146,13 +116,7 @@ export function App() {
       <div className="gate">
         <h1>CLAUDE HUB</h1>
         <p>Paste the access token (printed in the server console).</p>
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            setToken(input.trim());
-            void connect();
-          }}
-        >
+        <form onSubmit={(e) => { e.preventDefault(); setToken(input.trim()); void connect(); }}>
           <input value={input} onChange={(e) => setInput(e.target.value)} placeholder="token" autoFocus />
           <button type="submit">Enter</button>
         </form>
@@ -160,16 +124,60 @@ export function App() {
     );
   }
 
+  if (!state) return <div className="gate">loading…</div>;
+
+  const selectedProject = state.projects.find((p) => p.id === selected) ?? null;
+  const projectUsage = selected && selected !== UNASSIGNED
+    ? state.usage.perProject.find((p) => p.projectId === selected)
+    : selected === UNASSIGNED
+      ? state.usage.perProject.find((p) => p.projectId === UNASSIGNED)
+      : undefined;
+
   return (
-    <div className="shell">
-      <header>
-        <h1>CLAUDE HUB</h1>
-        <label className="toggle">
-          <input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} />
-          show archived
-        </label>
-      </header>
-      <Board sessions={sessions} showArchived={showArchived} warnings={warnings} />
+    <div className="layout">
+      <aside className="sidebar">
+        <h1 className="brand">{state.config.title.toUpperCase()}</h1>
+        <NeedsYou items={state.attention} onDismiss={(k, m) => void dismissAttention(k, m).catch(() => {})} />
+        <nav className="proj-nav">
+          <div className="sidebar-head">Projects</div>
+          <button className={selected === null ? "nav on" : "nav"} onClick={() => setSelected(null)}>All sessions</button>
+          {state.projects.map((p) => (
+            <button key={p.id} className={selected === p.id ? "nav on" : "nav"} onClick={() => setSelected(p.id)}>
+              <span className="nav-dot" style={{ background: p.color }} />{p.name}
+            </button>
+          ))}
+          <button className={selected === UNASSIGNED ? "nav on" : "nav"} onClick={() => setSelected(UNASSIGNED)}>Unassigned</button>
+          <button className="nav manage" onClick={() => setManaging(true)}>＋ Manage projects</button>
+        </nav>
+        <div className="toggles">
+          <label><input type="checkbox" checked={sound} onChange={(e) => { setSound(e.target.checked); setSoundEnabled(e.target.checked); }} /> sound</label>
+          <label><input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} /> archived</label>
+        </div>
+        {state.warnings.length > 0 && (
+          <div className="warn-chip" title={state.warnings.join("\n")}>⚠ {state.warnings.length} warning{state.warnings.length > 1 ? "s" : ""}</div>
+        )}
+      </aside>
+
+      <main className="main">
+        <UsageHeader usage={state.usage} sessions={state.sessions} />
+        {selected === null ? (
+          <Board
+            sessions={filteredSessions}
+            projects={state.projects}
+            assignments={state.assignments}
+            showArchived={showArchived}
+            onAssign={(k, pid) => void setSessionProject(k, pid).catch(() => {})}
+          />
+        ) : (
+          <ProjectPage
+            project={selectedProject ?? (selected === UNASSIGNED ? { id: UNASSIGNED, name: "Unassigned", color: "#6b7a8c" } : null)}
+            sessions={filteredSessions.filter((s) => showArchived || !s.isArchived)}
+            usage={projectUsage}
+          />
+        )}
+      </main>
+
+      {managing && <ProjectManager projects={state.projects} onClose={() => setManaging(false)} />}
     </div>
   );
 }

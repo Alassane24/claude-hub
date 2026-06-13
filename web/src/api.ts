@@ -1,13 +1,10 @@
-// ⚠️ MUST mirror server/src/types.ts (SessionInfo + TokenTotals). The wire
-// format is untyped JSON with no shared package, so these two files are edited
-// together — change one, change the other, or fields silently go undefined here.
+// ⚠️ SessionInfo + TokenTotals MUST mirror server/src/types.ts. ProjectRow
+// mirrors server/src/db.ts; AttentionItem mirrors server/src/attention.ts;
+// Bucketed/UsageSummary mirror server/src/usage.ts. Wire format is untyped JSON —
+// change a server shape, change it here too.
+import type { TokenTotals } from "./format";
 
-export interface TokenTotals {
-  input: number;
-  output: number;
-  cacheWrite: number;
-  cacheRead: number;
-}
+export type { TokenTotals };
 
 export interface SessionInfo {
   key: string;
@@ -26,8 +23,52 @@ export interface SessionInfo {
   source: "cowork" | "cli";
 }
 
-const KEY = "hub_token";
+export interface ProjectRow {
+  id: string;
+  name: string;
+  color: string;
+  sortOrder: number;
+  cwdGlobs: string[];
+  titleKeywords: string[];
+  createdAt: number;
+}
 
+export interface AttentionItem {
+  sessionKey: string;
+  title: string;
+  reason: "question" | "permission";
+  tool: string | null;
+  marker: string;
+  firstSeen: number;
+  lastActivityAt: number;
+}
+
+export interface Bucketed {
+  today: TokenTotals;
+  week: TokenTotals;
+  all: TokenTotals;
+}
+
+export interface UsageSummary {
+  global: Bucketed;
+  perSession: Array<{ key: string } & Bucketed>;
+  perProject: Array<{ projectId: string } & Bucketed>;
+  topSessions: Array<{ key: string; total: number }>;
+}
+
+export interface HubState {
+  sessions: SessionInfo[];
+  warnings: string[];
+  assignments: Record<string, string | null>;
+  projects: ProjectRow[];
+  attention: AttentionItem[];
+  usage: UsageSummary;
+  config: { ntfyConfigured: boolean; title: string };
+}
+
+export const UNASSIGNED = "__unassigned__";
+
+const KEY = "hub_token";
 export function getToken(): string | null {
   return localStorage.getItem(KEY);
 }
@@ -38,19 +79,40 @@ export function clearToken(): void {
   localStorage.removeItem(KEY);
 }
 
-export async function fetchSessions(): Promise<{ sessions: SessionInfo[]; warnings: string[] }> {
-  const res = await fetch("/api/sessions", {
-    headers: { Authorization: `Bearer ${getToken() ?? ""}` },
+async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${getToken() ?? ""}`,
+      ...(init.headers ?? {}),
+    },
   });
   if (res.status === 401) throw new Error("unauthorized");
   if (!res.ok) throw new Error(`api error ${res.status}`);
-  return res.json();
+  if (res.status === 204) return undefined as T;
+  return res.json() as Promise<T>;
 }
 
+export const fetchState = () => api<HubState>("/api/sessions");
+export const createProject = (body: Partial<ProjectRow>) =>
+  api<ProjectRow>("/api/projects", { method: "POST", body: JSON.stringify(body) });
+export const updateProject = (id: string, body: Partial<ProjectRow>) =>
+  api<ProjectRow>(`/api/projects/${id}`, { method: "PATCH", body: JSON.stringify(body) });
+export const deleteProject = (id: string) =>
+  api<void>(`/api/projects/${id}`, { method: "DELETE" });
+export const setSessionProject = (key: string, projectId: string | null | "auto") =>
+  api<unknown>(`/api/sessions/${encodeURIComponent(key)}/project`, {
+    method: "POST",
+    body: JSON.stringify({ projectId }),
+  });
+export const dismissAttention = (key: string, marker: string) =>
+  api<void>(`/api/attention/${encodeURIComponent(key)}/${encodeURIComponent(marker)}/dismiss`, {
+    method: "POST",
+  });
+
 export interface SocketHandlers {
-  onSnapshot: (sessions: SessionInfo[], warnings: string[]) => void;
-  /** Fired on EVERY inbound frame (including heartbeats) so the caller can run a
-   *  watchdog timer that detects a stalled/half-open stream. */
+  onSnapshot: (state: HubState) => void;
   onAnyMessage?: () => void;
 }
 
@@ -60,7 +122,7 @@ export function openSocket(handlers: SocketHandlers): WebSocket {
   ws.onmessage = (ev) => {
     handlers.onAnyMessage?.();
     const msg = JSON.parse(ev.data);
-    if (msg.type === "sessions") handlers.onSnapshot(msg.sessions, msg.warnings ?? []);
+    if (msg.type === "sessions") handlers.onSnapshot(msg as HubState);
   };
   return ws;
 }
