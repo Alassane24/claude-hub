@@ -7,8 +7,9 @@
    - Palettes: WCAG-checked rows (Fintech gold / Financial-dashboard slate /
      true-black). --on-* tokens carry the accessible text color for accent fills.
    Three themes switch via html[data-theme]; default (no attr) = Deco Gold.
+   Fonts are self-hosted (Fontsource, imported in main.tsx) — no CDN, no external
+   calls. Stacks below name the canonical families those packages register.
    ========================================================================== */
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap');
 
 :root {
   /* Type + rhythm (shared across themes) */
