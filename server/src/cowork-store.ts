@@ -38,27 +38,25 @@ function listDirs(p: string): string[] {
   }
 }
 
-/** Parse one local_*.json. Returns null on missing/corrupt file (caller decides
- *  whether to warn). Mirrors the per-field tolerance of readStore(). */
-export function readStoreFile(filePath: string): CoworkSession | null {
-  try {
-    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
-    return {
-      coworkId: str(raw.sessionId) ?? path.basename(filePath, ".json"),
-      cliSessionId: str(raw.cliSessionId),
-      title: str(raw.title),
-      cwd: str(raw.cwd),
-      model: str(raw.model),
-      effort: str(raw.effort),
-      permissionMode: str(raw.permissionMode),
-      isArchived: raw.isArchived === true,
-      createdAt: num(raw.createdAt),
-      lastActivityAt: num(raw.lastActivityAt),
-      completedTurns: num(raw.completedTurns),
-    };
-  } catch {
-    return null;
-  }
+/** Map a raw parsed local_*.json object to a CoworkSession, applying per-field
+ *  type tolerance. coworkId falls back to the file's basename when sessionId is
+ *  absent, so callers pass the file's full path (path.basename strips dirs). The
+ *  single source of truth for the field mapping shared by readStore() and
+ *  readStoreFile() — add new CoworkSession fields here only. */
+function parseRawSession(raw: Record<string, unknown>, filePath: string): CoworkSession {
+  return {
+    coworkId: str(raw.sessionId) ?? path.basename(filePath, ".json"),
+    cliSessionId: str(raw.cliSessionId),
+    title: str(raw.title),
+    cwd: str(raw.cwd),
+    model: str(raw.model),
+    effort: str(raw.effort),
+    permissionMode: str(raw.permissionMode),
+    isArchived: raw.isArchived === true,
+    createdAt: num(raw.createdAt),
+    lastActivityAt: num(raw.lastActivityAt),
+    completedTurns: num(raw.completedTurns),
+  };
 }
 
 export function readStore(storeRoot: string): StoreResult {
@@ -78,19 +76,7 @@ export function readStore(storeRoot: string): StoreResult {
         const full = path.join(userDir, f);
         try {
           const raw = JSON.parse(fs.readFileSync(full, "utf8")) as Record<string, unknown>;
-          sessions.push({
-            coworkId: str(raw.sessionId) ?? path.basename(f, ".json"),
-            cliSessionId: str(raw.cliSessionId),
-            title: str(raw.title),
-            cwd: str(raw.cwd),
-            model: str(raw.model),
-            effort: str(raw.effort),
-            permissionMode: str(raw.permissionMode),
-            isArchived: raw.isArchived === true,
-            createdAt: num(raw.createdAt),
-            lastActivityAt: num(raw.lastActivityAt),
-            completedTurns: num(raw.completedTurns),
-          });
+          sessions.push(parseRawSession(raw, full));
         } catch {
           warnings.push(`unreadable session file: ${full}`);
         }
@@ -98,4 +84,16 @@ export function readStore(storeRoot: string): StoreResult {
     }
   }
   return { sessions, warnings };
+}
+
+/** Parse one local_*.json. Returns null on missing/corrupt file (caller decides
+ *  whether to warn). Mirrors the per-field tolerance of readStore() by sharing
+ *  parseRawSession(). */
+export function readStoreFile(filePath: string): CoworkSession | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    return parseRawSession(raw, filePath);
+  } catch {
+    return null;
+  }
 }

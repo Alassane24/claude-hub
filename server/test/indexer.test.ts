@@ -506,10 +506,12 @@ describe("SessionIndex persistence", () => {
 });
 
 describe("SessionIndex.applyStoreFileChange", () => {
-  it("splices a single changed store file without dropping others", () => {
+  it("splices a single changed store file without dropping others (add path)", () => {
     const { storeRoot, projectsRoot } = fixture();
     const idx = new SessionIndex({ storeRoot, projectsRoot, now: () => Date.parse("2026-06-12T12:00:00Z") });
     idx.scan();
+    let updates = 0;
+    idx.onUpdate(() => updates++);
     const userDir = path.join(storeRoot, "org", "user");
     // add a new store file after the initial scan
     fs.writeFileSync(
@@ -520,5 +522,42 @@ describe("SessionIndex.applyStoreFileChange", () => {
     const list = idx.list();
     expect(list.find((s) => s.title === "Second")).toBeTruthy();
     expect(list.find((s) => s.key === "cli-aaa")).toBeTruthy(); // existing preserved
+    expect(updates).toBe(1); // emit fires exactly once on a single-file change
+  });
+
+  it("replaces an existing store row in place — no duplicate, value updated (replace path)", () => {
+    const { storeRoot, projectsRoot } = fixture();
+    const idx = new SessionIndex({ storeRoot, projectsRoot, now: () => Date.parse("2026-06-12T12:00:00Z") });
+    idx.scan();
+    let updates = 0;
+    idx.onUpdate(() => updates++);
+
+    const userDir = path.join(storeRoot, "org", "user");
+    const file = path.join(userDir, "local_one.json");
+    // Overwrite the SAME store file that existed at scan time with changed data —
+    // the dominant real-world event (Cowork CLI bumps completedTurns/title on an
+    // active session). findIndex must hit (i >= 0) and splice in place.
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        sessionId: "local_one",
+        cliSessionId: "cli-aaa",
+        title: "Desktop Session (renamed)",
+        cwd: "A:\\Cowork",
+        model: "claude-fable-5",
+        isArchived: false,
+        lastActivityAt: Date.parse("2026-06-12T10:30:00Z"),
+        completedTurns: 12, // was 9
+      }),
+    );
+    idx.applyStoreFileChange(file);
+
+    // The critical guard: exactly one row joins to cli-aaa — not two.
+    const desktop = idx.list().filter((s) => s.key === "cli-aaa");
+    expect(desktop).toHaveLength(1);
+    // And the updated values are reflected.
+    expect(desktop[0].title).toBe("Desktop Session (renamed)");
+    expect(desktop[0].turns).toBe(12);
+    expect(updates).toBe(1); // single emit for the in-place replace
   });
 });

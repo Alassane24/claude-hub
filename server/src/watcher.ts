@@ -4,9 +4,9 @@ import type { SessionIndex } from "./indexer.js";
 /** Debounce window for both watchers' per-file callbacks. Transcript reads are
  *  cheap incremental tails, so keep this snappy. */
 const TRANSCRIPT_DEBOUNCE_MS = 250;
-/** Store changes trigger a full re-read of every local_*.json (no incremental
- *  store reads until SQLite lands in Phase 1b), so debounce these longer to
- *  amortize bursts during an active Cowork session. */
+/** Store add/change events route to applyStoreFileChange (a single-file
+ *  incremental read); only unlink triggers a full rescan. Debounce both longer
+ *  than transcripts to amortize bursts during an active Cowork session. */
 const STORE_DEBOUNCE_MS = 1000;
 /** projectsRoot layout is <projectsRoot>/<encoded-cwd>/<sessionId>.jsonl, so a
  *  transcript sits one directory below the root. depth:1 watches exactly that
@@ -42,7 +42,9 @@ export function startWatchers(
 ): FSWatcher[] {
   const onTranscript = makeDebouncer((p) => index.applyTranscriptChange(p), TRANSCRIPT_DEBOUNCE_MS);
   const onStoreFile = makeDebouncer((p) => index.applyStoreFileChange(p), STORE_DEBOUNCE_MS);
-  const onStoreRescan = makeDebouncer(() => index.applyStoreChange(), STORE_DEBOUNCE_MS);
+  // applyStoreChange takes no key; the debouncer's key ("store") is only its
+  // bucket. Name the param to make the deliberate discard visible.
+  const onStoreRescan = makeDebouncer((_key) => index.applyStoreChange(), STORE_DEBOUNCE_MS);
   const onTranscriptRemove = (p: string) => index.removeTranscript(p);
 
   const tw = chokidar
