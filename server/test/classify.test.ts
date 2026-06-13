@@ -24,4 +24,13 @@ describe("classify", () => {
     expect(classify("Read", { file_path: "x" }, config).route).toBe(false);
     expect(classify("Grep", { pattern: "x" }, config).route).toBe(false);
   });
+  it("fails open (never throws) when a pattern is an invalid regex", () => {
+    // A malformed pattern is skipped; a valid one alongside it still matches.
+    const mixed = { alwaysRoute: [], bashConsequential: ["[invalid", "\\brm\\b"] };
+    expect(classify("Bash", { command: "rm foo" }, mixed).route).toBe(true);
+    // All patterns bad → defers, never throws.
+    const allBad = { alwaysRoute: [], bashConsequential: ["[bad", "(unclosed"] };
+    expect(() => classify("Bash", { command: "anything" }, allBad)).not.toThrow();
+    expect(classify("Bash", { command: "anything" }, allBad).route).toBe(false);
+  });
 });

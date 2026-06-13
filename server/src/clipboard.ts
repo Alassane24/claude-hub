@@ -8,6 +8,6 @@ export function setClipboard(text: string, exec: typeof execFileSync = execFileS
     exec("clip.exe", [], { input: text, timeout: 3000 });
     return { ok: true };
   } catch (e) {
-    return { ok: false, error: (e as Error).message };
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
 }
