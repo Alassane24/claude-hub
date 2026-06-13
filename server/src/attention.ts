@@ -11,6 +11,9 @@ export interface AttentionItem {
   marker: string;
   firstSeen: number;
   lastActivityAt: number;
+  /** Mirrors SessionInfo.source. "cli" titles are transcript-derived, so the
+   *  ntfy push must scrub them (see server.ts notify). */
+  source: "cowork" | "cli";
 }
 
 export interface AttentionOptions {
@@ -48,6 +51,7 @@ export async function computeAttention(
       marker,
       firstSeen: row.firstSeen,
       lastActivityAt: s.lastActivityAt,
+      source: s.source,
     };
 
     if (row.notifiedAt == null) {

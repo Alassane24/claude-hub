@@ -192,7 +192,9 @@ export class HubDb {
       )
       .run(p.id, p.name, p.color, p.sortOrder, JSON.stringify(p.cwdGlobs), JSON.stringify(p.titleKeywords), p.createdAt);
   }
-  private getProjectRaw(id: string): ProjectRow | null {
+  /** Single-row fetch — avoids a full-table listProjects() scan when a caller
+   *  only needs one project (e.g. the PATCH handler returning the updated row). */
+  getProject(id: string): ProjectRow | null {
     const r = this.raw.prepare("SELECT * FROM projects WHERE id = ?").get(id) as
       | Record<string, unknown>
       | undefined;
@@ -211,7 +213,7 @@ export class HubDb {
     id: string,
     patch: Partial<Pick<ProjectRow, "name" | "color" | "sortOrder" | "cwdGlobs" | "titleKeywords">>,
   ): boolean {
-    const existing = this.getProjectRaw(id);
+    const existing = this.getProject(id);
     if (!existing) return false;
     const merged = { ...existing, ...patch };
     this.raw

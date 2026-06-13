@@ -44,23 +44,42 @@ export function createServer(index: SessionIndex, cfg: ServerConfig) {
 
   const hubTitle = (): string => db.getMeta("hub_title") ?? "Claude Hub";
 
-  const notify = (item: AttentionItem): Promise<boolean> =>
-    pushNtfy({
+  const notify = (item: AttentionItem): Promise<boolean> => {
+    // SECURITY: for CLI-only sessions the title is a 60-char slice of the user's
+    // first prompt (indexer.ts derives it from firstUserText). The ntfy body is
+    // POSTed to a public-by-knowledge third-party endpoint, and the spec §Security
+    // requires push bodies to carry no transcript content. Substitute a generic
+    // label for transcript-derived titles; the in-hub snapshot still shows the
+    // full title. Cowork sessions use the store-provided title, which is safe.
+    const label = item.source === "cli" ? "A CLI session" : item.title;
+    return pushNtfy({
       topic: db.getMeta("ntfy_topic") ?? "",
       title: hubTitle(),
-      message: `${item.title} — ${item.reason === "question" ? "needs your answer" : "waiting for permission"}`,
+      message: `${label} — ${item.reason === "question" ? "needs your answer" : "waiting for permission"}`,
       clickUrl: db.getMeta("hub_url") ?? undefined,
     });
+  };
 
   // Side-effecting pass: records first-seen + fires ntfy once per (session,turn).
   // Idempotent — safe to call on every tick and after mutations.
-  async function recompute(): Promise<void> {
-    currentAttention = await computeAttention(sorted(index.list()), {
-      db,
-      getState: (k) => index.getState(k),
-      now: now(),
-      notify,
+  // recompute() runs concurrently from three paths (onUpdate coalesce, liveness
+  // tick, dismiss handler). Chain them so a later-resolving recompute can't
+  // clobber `currentAttention` with stale data — invocations queue, not race.
+  let recomputeChain: Promise<unknown> = Promise.resolve();
+  function recompute(): Promise<void> {
+    // Run after whatever is currently queued (settled either way, so a prior
+    // rejection can't poison the chain), then return THIS run's promise so the
+    // caller still sees its own failure (e.g. the dismiss handler's .catch(next)).
+    const run = recomputeChain.then(async () => {
+      currentAttention = await computeAttention(sorted(index.list()), {
+        db,
+        getState: (k) => index.getState(k),
+        now: now(),
+        notify,
+      });
     });
+    recomputeChain = run.catch(() => {}); // tail never stays rejected
+    return run;
   }
 
   function buildState() {
@@ -116,7 +135,7 @@ export function createServer(index: SessionIndex, cfg: ServerConfig) {
     const ok = db.updateProject(req.params.id, patch);
     if (!ok) return res.status(404).json({ error: "not found" });
     pushSnapshot();
-    res.json(db.listProjects().find((p) => p.id === req.params.id));
+    res.json(db.getProject(req.params.id));
   });
 
   app.delete("/api/projects/:id", (req: Request, res: Response) => {
@@ -136,11 +155,17 @@ export function createServer(index: SessionIndex, cfg: ServerConfig) {
     res.json({ sessionKey: req.params.key, override: db.getOverride(req.params.key) });
   });
 
-  app.post("/api/attention/:key/:marker/dismiss", async (req: Request, res: Response) => {
+  app.post("/api/attention/:key/:marker/dismiss", (req: Request, res: Response, next) => {
+    // Express 4 does NOT forward async-handler rejections to error middleware, so
+    // an uncaught rejection here would become a process-killing unhandledRejection.
+    // Keep the handler sync and route any recompute() failure through next(err).
     db.dismissAttention(req.params.key, req.params.marker, now());
-    await recompute();
-    pushSnapshot();
-    res.status(204).end();
+    recompute()
+      .then(() => {
+        pushSnapshot();
+        res.status(204).end();
+      })
+      .catch(next);
   });
 
   app.get("/api/config", (_req: Request, res: Response) => {
@@ -152,7 +177,9 @@ export function createServer(index: SessionIndex, cfg: ServerConfig) {
     if (typeof b.ntfyTopic === "string") db.setMeta("ntfy_topic", b.ntfyTopic.trim());
     if (typeof b.title === "string" && b.title.trim()) db.setMeta("hub_title", b.title.trim());
     pushSnapshot();
-    res.json({ ntfyTopic: db.getMeta("ntfy_topic") ?? "", title: hubTitle() });
+    // Return the full config (incl. hubUrl) so PATCH matches GET — callers don't
+    // need a follow-up GET to get a consistent picture.
+    res.json({ ntfyTopic: db.getMeta("ntfy_topic") ?? "", title: hubTitle(), hubUrl: db.getMeta("hub_url") ?? "" });
   });
 
   if (cfg.webDist) app.use(express.static(cfg.webDist));
@@ -161,9 +188,13 @@ export function createServer(index: SessionIndex, cfg: ServerConfig) {
     const wss = new WebSocketServer({ noServer: true });
 
     server.on("upgrade", (req, socket, head) => {
+      // ECONNRESET on the raw socket before handshake completion crashes the
+      // process without this log-and-continue guard; ws takes over after upgrade.
       const onSocketError = (err: Error) =>
         console.error("[hub] ws upgrade socket error:", err.message);
       socket.on("error", onSocketError);
+      // new URL() throws synchronously on a malformed target (e.g. "//[") — it
+      // would escape this listener as an uncaughtException, so reject instead.
       let url: URL;
       try {
         url = new URL(req.url ?? "/", "http://localhost");
@@ -195,6 +226,8 @@ export function createServer(index: SessionIndex, cfg: ServerConfig) {
     type LiveSocket = WebSocket & { isAlive?: boolean };
 
     wss.on("connection", (ws: LiveSocket) => {
+      // ws re-emits Receiver protocol errors (unmasked frame, bad UTF-8) here;
+      // without this listener Node turns them into a process-killing uncaughtException.
       ws.on("error", (err) => console.error("[hub] ws connection error:", err.message));
       ws.isAlive = true;
       ws.on("pong", () => {

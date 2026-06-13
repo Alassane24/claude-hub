@@ -41,6 +41,7 @@ export interface AttentionItem {
   marker: string;
   firstSeen: number;
   lastActivityAt: number;
+  source: "cowork" | "cli";
 }
 
 export interface Bucketed {
