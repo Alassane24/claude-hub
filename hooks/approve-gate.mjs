@@ -4,6 +4,7 @@
 // no output -> Claude Code shows its normal permission prompt).
 import fs from "node:fs";
 import { decideFromHook } from "./lib/gate.mjs";
+import { httpFetch } from "./lib/http-fetch.mjs";
 
 function readStdin() {
   try { return fs.readFileSync(0, "utf8"); } catch { return ""; }
@@ -18,7 +19,9 @@ let payload = {};
 try { payload = JSON.parse(readStdin()); } catch { process.exit(0); } // unparseable -> defer
 
 try {
-  const out = await decideFromHook({ payload, env: process.env, fetchImpl: fetch, config: loadConfig(process.env) });
+  // httpFetch (node http), NOT global fetch — undici blocks the hub's port 4190
+  // as a WHATWG "bad port". See hooks/lib/http-fetch.mjs.
+  const out = await decideFromHook({ payload, env: process.env, fetchImpl: httpFetch, config: loadConfig(process.env) });
   if (out) process.stdout.write(out);
 } catch {
   /* never let the hook throw into Claude Code -> defer */
