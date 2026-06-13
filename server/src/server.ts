@@ -10,10 +10,21 @@ import { resolveAssignments } from "./projects.js";
 import { aggregateUsage } from "./usage.js";
 import { computeAttention, type AttentionItem } from "./attention.js";
 import { pushNtfy } from "./ntfy.js";
+import { ApprovalQueue } from "./approvals.js";
+import { computeRelay, type RelayItem } from "./relay.js";
+import { setClipboard } from "./clipboard.js";
 
 const WS_COALESCE_MS = 500;
 const LIVENESS_INTERVAL_MS = 30_000;
 const HEARTBEAT_MS = 60_000;
+
+/** A pending approval older than this is auto-expired (matches the hook's poll window). */
+const APPROVAL_TTL_MS = 5 * 60_000;
+/** Cap a single long-poll so the hook re-polls and the socket never hangs forever. */
+const APPROVAL_WAIT_MAX_MS = 28_000;
+/** Resolved (allow/deny/expired) approvals older than this are pruned so the
+ *  table doesn't grow forever. Recent ones stay for the timeline. */
+const APPROVAL_KEEP_MS = 60 * 60_000;
 
 export interface ServerConfig {
   token: string;
@@ -38,11 +49,31 @@ export function createServer(index: SessionIndex, cfg: ServerConfig) {
   const db = cfg.db;
   const now = cfg.now ?? (() => Date.now());
 
+  const queue = new ApprovalQueue(db);
+  let currentRelay: RelayItem[] = [];
+
   let currentAttention: AttentionItem[] = [];
   // Set by attachWs once a WS server exists; before that, a no-op.
   let pushSnapshot: () => void = () => {};
 
   const hubTitle = (): string => db.getMeta("hub_title") ?? "Claude Hub";
+
+  const relayNotify = (item: RelayItem): Promise<boolean> =>
+    pushNtfy({
+      topic: db.getMeta("ntfy_topic") ?? "",
+      title: hubTitle(),
+      message: `${item.fromTitle} → ${item.toTitle} — handoff ready${item.pingPong ? " (ping-pong!)" : ""}`,
+      clickUrl: db.getMeta("hub_url") ?? undefined,
+    });
+
+  const approvalNotify = (sessionTitle: string, tool: string): Promise<boolean> =>
+    pushNtfy({
+      topic: db.getMeta("ntfy_topic") ?? "",
+      title: hubTitle(),
+      // VAGUE by policy: tool + session only, never the command/file text.
+      message: `${sessionTitle} wants to use ${tool} — approve in the hub`,
+      clickUrl: db.getMeta("hub_url") ?? undefined,
+    });
 
   const notify = (item: AttentionItem): Promise<boolean> => {
     // SECURITY: for CLI-only sessions the title is a 60-char slice of the user's
@@ -71,12 +102,21 @@ export function createServer(index: SessionIndex, cfg: ServerConfig) {
     // rejection can't poison the chain), then return THIS run's promise so the
     // caller still sees its own failure (e.g. the dismiss handler's .catch(next)).
     const run = recomputeChain.then(async () => {
-      currentAttention = await computeAttention(sorted(index.list()), {
+      const list = sorted(index.list());
+      currentAttention = await computeAttention(list, {
         db,
         getState: (k) => index.getState(k),
         now: now(),
         notify,
       });
+      currentRelay = await computeRelay(list, {
+        db,
+        getState: (k) => index.getState(k),
+        now: now(),
+        notify: relayNotify,
+      });
+      queue.expireStale(APPROVAL_TTL_MS, now());
+      db.pruneApprovals(APPROVAL_KEEP_MS, now()); // I-1: keep the approvals table bounded
     });
     recomputeChain = run.catch(() => {}); // tail never stays rejected
     return run;
@@ -93,6 +133,8 @@ export function createServer(index: SessionIndex, cfg: ServerConfig) {
       assignments: Object.fromEntries(assign),
       projects,
       attention: currentAttention,
+      approvals: queue.list().filter((a) => a.status === "pending"),
+      relay: currentRelay,
       usage,
       config: { ntfyConfigured: !!db.getMeta("ntfy_topic"), title: hubTitle() },
     };
@@ -180,6 +222,103 @@ export function createServer(index: SessionIndex, cfg: ServerConfig) {
     // Return the full config (incl. hubUrl) so PATCH matches GET — callers don't
     // need a follow-up GET to get a consistent picture.
     res.json({ ntfyTopic: db.getMeta("ntfy_topic") ?? "", title: hubTitle(), hubUrl: db.getMeta("hub_url") ?? "" });
+  });
+
+  // --- Remote Approval Gateway ---
+  // Called BY THE HOOK (Bearer token). Creates a pending approval + pushes phone.
+  app.post("/api/approvals", (req: Request, res: Response) => {
+    const b = req.body ?? {};
+    if (typeof b.sessionKey !== "string" || typeof b.tool !== "string") {
+      return res.status(400).json({ error: "sessionKey and tool required" });
+    }
+    const id = crypto.randomUUID();
+    queue.create({
+      id,
+      sessionKey: b.sessionKey,
+      tool: b.tool,
+      summary: typeof b.summary === "string" ? b.summary : "",
+      cwd: typeof b.cwd === "string" ? b.cwd : "",
+      createdAt: now(),
+    });
+    const title = sorted(index.list()).find((s) => s.key === b.sessionKey)?.title ?? "A session";
+    void approvalNotify(title, b.tool);
+    pushSnapshot();
+    res.status(201).json({ id });
+  });
+
+  // Called BY THE HOOK: long-poll for the decision.
+  app.get("/api/approvals/:id/wait", async (req: Request, res: Response) => {
+    const want = Number(req.query.timeoutMs);
+    const timeoutMs = Math.min(Number.isFinite(want) && want > 0 ? want : APPROVAL_WAIT_MAX_MS, APPROVAL_WAIT_MAX_MS);
+    const decision = await queue.waitForDecision(req.params.id, timeoutMs);
+    res.json(decision);
+  });
+
+  // Called BY THE UI: decide.
+  app.post("/api/approvals/:id/decide", (req: Request, res: Response) => {
+    const b = req.body ?? {};
+    if (b.decision !== "allow" && b.decision !== "deny") {
+      return res.status(400).json({ error: "decision must be 'allow' or 'deny'" });
+    }
+    const ok = queue.decide(req.params.id, b.decision, typeof b.note === "string" ? b.note : null, now());
+    pushSnapshot();
+    res.status(ok ? 200 : 404).json({ ok });
+  });
+
+  // --- Relay Mode ---
+  app.post("/api/relay/pairs", (req: Request, res: Response) => {
+    const b = req.body ?? {};
+    if (typeof b.coderKey !== "string" || typeof b.supervisorKey !== "string") {
+      return res.status(400).json({ error: "coderKey and supervisorKey required" });
+    }
+    const pair = {
+      id: crypto.randomUUID(),
+      coderKey: b.coderKey,
+      supervisorKey: b.supervisorKey,
+      projectId: typeof b.projectId === "string" ? b.projectId : null,
+      template: typeof b.template === "string" && b.template.trim() ? b.template : "REVIEW THE WORK BELOW:\n\n{{output}}\n\n{{diff}}",
+      gitDiff: b.gitDiff !== false,
+      active: b.active !== false,
+      rounds: 0,
+      createdAt: now(),
+    };
+    db.insertRelayPair(pair);
+    pushSnapshot();
+    res.status(201).json(pair);
+  });
+
+  app.patch("/api/relay/pairs/:id", (req: Request, res: Response) => {
+    const b = req.body ?? {};
+    const patch: Record<string, unknown> = {};
+    for (const k of ["coderKey", "supervisorKey", "projectId", "template"] as const) {
+      if (typeof b[k] === "string") patch[k] = b[k];
+    }
+    if (typeof b.gitDiff === "boolean") patch.gitDiff = b.gitDiff;
+    if (typeof b.active === "boolean") patch.active = b.active;
+    const ok = db.updateRelayPair(req.params.id, patch);
+    pushSnapshot();
+    res.status(ok ? 200 : 404).json({ ok });
+  });
+
+  app.delete("/api/relay/pairs/:id", (req: Request, res: Response) => {
+    db.deleteRelayPair(req.params.id);
+    pushSnapshot();
+    res.status(204).end();
+  });
+
+  // Copy a handoff to the PC clipboard (clip.exe). Returns the text too so the
+  // phone can tap-to-copy when it isn't the PC.
+  app.post("/api/relay/handoffs/:id/copy", (req: Request, res: Response) => {
+    const h = db.getHandoff(req.params.id);
+    if (!h) return res.status(404).json({ error: "not found" });
+    const r = setClipboard(h.text);
+    res.json({ ok: r.ok, text: h.text, error: r.error });
+  });
+
+  app.post("/api/relay/handoffs/:id/sent", (req: Request, res: Response) => {
+    db.markHandoffSent(req.params.id, now());
+    pushSnapshot();
+    res.status(204).end();
   });
 
   if (cfg.webDist) app.use(express.static(cfg.webDist));

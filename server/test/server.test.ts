@@ -48,6 +48,8 @@ describe("api", () => {
     expect(res.body).toMatchObject({ sessions: [], warnings: [], projects: [], attention: [] });
     expect(res.body.assignments).toBeDefined();
     expect(res.body.usage.global.all).toEqual({ input: 0, output: 0, cacheWrite: 0, cacheRead: 0 });
+    expect(res.body).toHaveProperty("approvals");
+    expect(res.body).toHaveProperty("relay");
   });
 
   it("/api/sessions sorts RUNNING first, then lastActivityAt desc", async () => {
@@ -406,5 +408,39 @@ describe("api", () => {
 
     ws.close();
     await srv.close();
+  });
+
+  it("approval flow: hook creates -> UI decides -> waiter resolves", async () => {
+    const { idx, db } = setup();
+    const { app } = createServer(idx, { token: TOKEN, webDist: null, db });
+    const created = await request(app).post("/api/approvals").set("Authorization", `Bearer ${TOKEN}`)
+      .send({ sessionKey: "s1", tool: "Bash", summary: "git commit -m x", cwd: "A:/p" }).expect(201);
+    const id = created.body.id as string;
+    const state = await request(app).get("/api/sessions").set("Authorization", `Bearer ${TOKEN}`);
+    expect(state.body.approvals).toHaveLength(1);
+    // a wait that we resolve by deciding mid-flight
+    const waitP = request(app).get(`/api/approvals/${id}/wait?timeoutMs=2000`).set("Authorization", `Bearer ${TOKEN}`);
+    await request(app).post(`/api/approvals/${id}/decide`).set("Authorization", `Bearer ${TOKEN}`).send({ decision: "deny", note: "no" }).expect(200);
+    const waited = await waitP;
+    expect(waited.body).toEqual({ status: "deny", note: "no" });
+  });
+
+  it("approval routes require the Bearer token", async () => {
+    const { idx, db } = setup();
+    const { app } = createServer(idx, { token: TOKEN, webDist: null, db });
+    await request(app).post("/api/approvals").send({ sessionKey: "s", tool: "Write" }).expect(401);
+    await request(app).get("/api/approvals/x/wait").expect(401);
+  });
+
+  it("relay pair CRUD + handoff sent", async () => {
+    const { idx, db } = setup();
+    const { app } = createServer(idx, { token: TOKEN, webDist: null, db });
+    const p = await request(app).post("/api/relay/pairs").set("Authorization", `Bearer ${TOKEN}`)
+      .send({ coderKey: "c", supervisorKey: "s", gitDiff: false }).expect(201);
+    expect(db.listRelayPairs()).toHaveLength(1);
+    db.insertRelayHandoff({ id: "h1", pairId: p.body.id, direction: "coder_to_supervisor", sourceKey: "c", marker: "m", text: "go", createdAt: 1 });
+    await request(app).post("/api/relay/handoffs/h1/sent").set("Authorization", `Bearer ${TOKEN}`).expect(204);
+    expect(db.getHandoff("h1")!.status).toBe("sent");
+    await request(app).delete(`/api/relay/pairs/${p.body.id}`).set("Authorization", `Bearer ${TOKEN}`).expect(204);
   });
 });
