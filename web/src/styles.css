@@ -1,6 +1,7 @@
 :root {
   --bg: #0a0e12; --panel: #11171e; --border: #1d2733; --text: #d7e0ea; --dim: #6b7a8c;
-  --accent: #39d98a; --accent-dim: #1d6b46; --warn: #ffb454; --danger: #ff6b6b;
+  --accent: #39d98a; --accent-dim: #1d6b46; --warn: #ffb454;
+  --danger: #ff6b6b; /* reserved token for the Task 12 design pass; no rule uses it yet */
   font-family: "Segoe UI", system-ui, sans-serif;
 }
 * { box-sizing: border-box; }
@@ -41,6 +42,7 @@ body { margin: 0; background: var(--bg); color: var(--text); }
 .usage-label { color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; }
 .top-sessions { color: var(--dim); font-size: 12px; display: flex; gap: 10px; flex-wrap: wrap; }
 .top-label { color: var(--text); }
+.top-item { color: var(--dim); }
 
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
 .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }

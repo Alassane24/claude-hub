@@ -38,12 +38,19 @@ export function App() {
   }
   function closeSocket(ws: WebSocket | null) {
     if (!ws) return;
+    // Detach onclose BEFORE closing: an intentional close must not trigger the
+    // onclose→scheduleReconnect→connect→close loop. Drop onmessage too so a
+    // late frame can't resurrect handlers on a socket we're discarding.
     ws.onclose = null; ws.onmessage = null; ws.close();
   }
   function scheduleReconnect(gen: number) {
+    // Dedup: at most one pending retry timer. A burst of close/error events
+    // must collapse into a single reconnect, not stack RECONNECT_DELAY timers.
     if (retryRef.current) return;
     retryRef.current = setTimeout(() => {
       retryRef.current = null;
+      // gen guard: skip if a newer connect() superseded this attempt, so a
+      // stale socket's callback can't resurrect an obsolete generation.
       if (gen === genRef.current && getToken()) void connect();
     }, RECONNECT_DELAY_MS);
   }
@@ -171,7 +178,8 @@ export function App() {
         ) : (
           <ProjectPage
             project={selectedProject ?? (selected === UNASSIGNED ? { id: UNASSIGNED, name: "Unassigned", color: "#6b7a8c" } : null)}
-            sessions={filteredSessions.filter((s) => showArchived || !s.isArchived)}
+            sessions={filteredSessions}
+            showArchived={showArchived}
             usage={projectUsage}
           />
         )}

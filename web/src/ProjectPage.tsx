@@ -11,14 +11,17 @@ const empty: Bucketed = {
 export function ProjectPage({
   project,
   sessions,
+  showArchived,
   usage,
 }: {
-  project: { id: string; name: string; color: string } | null;
+  project: Pick<ProjectRow, "id" | "name" | "color"> | null;
   sessions: SessionInfo[];
+  showArchived: boolean;
   usage: Bucketed | undefined;
 }) {
   const u = usage ?? empty;
-  const timeline = [...sessions].sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+  const visible = sessions.filter((s) => showArchived || !s.isArchived);
+  const timeline = [...visible].sort((a, b) => b.lastActivityAt - a.lastActivityAt);
   return (
     <div className="project-page">
       <h2 style={{ borderColor: project?.color }}>{project ? project.name : "Unassigned"}</h2>

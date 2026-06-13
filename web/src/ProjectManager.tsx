@@ -12,7 +12,7 @@ export function ProjectManager({ projects, onClose }: { projects: ProjectRow[]; 
   async function add() {
     if (!name.trim()) return;
     await createProject({ name, color, cwdGlobs: splitList(globs), titleKeywords: splitList(keywords) });
-    setName(""); setGlobs(""); setKeywords("");
+    setName(""); setColor("#5b8def"); setGlobs(""); setKeywords("");
   }
 
   return (
@@ -37,12 +37,12 @@ export function ProjectManager({ projects, onClose }: { projects: ProjectRow[]; 
               <input
                 defaultValue={p.cwdGlobs.join(", ")}
                 placeholder="cwd globs"
-                onBlur={(e) => void updateProject(p.id, { cwdGlobs: e.target.value.split(",").map((x) => x.trim()).filter(Boolean) })}
+                onBlur={(e) => void updateProject(p.id, { cwdGlobs: splitList(e.target.value) })}
               />
               <input
                 defaultValue={p.titleKeywords.join(", ")}
                 placeholder="title keywords"
-                onBlur={(e) => void updateProject(p.id, { titleKeywords: e.target.value.split(",").map((x) => x.trim()).filter(Boolean) })}
+                onBlur={(e) => void updateProject(p.id, { titleKeywords: splitList(e.target.value) })}
               />
               <button onClick={() => void deleteProject(p.id)}>delete</button>
             </div>
