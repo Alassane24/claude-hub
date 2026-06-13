@@ -97,20 +97,64 @@ function parseJsonArray(v: string): string[] {
   }
 }
 
+/** Bump when the on-disk schema changes. There is no migration runner — the
+ *  policy is "delete data/hub.db to rebuild". This constant is load-bearing: a
+ *  stored version that differs from it surfaces a warning so a maintainer who
+ *  adds a column is told their old DB is stale instead of silently diverging. */
+export const SCHEMA_VERSION = "1";
+
 export class HubDb {
   /** Escape hatch for tests/pragmas; production code uses the typed methods. */
   readonly raw: Database.Database;
+  /** Non-fatal schema-drift warnings (e.g. an older DB opened by newer code). */
+  readonly warnings: string[] = [];
+
+  // Hot-path statements (called per transcript-advance from the indexer) are
+  // prepared once in the constructor and reused; better-sqlite3 does not cache
+  // across prepare(). Assigned in the constructor because field initializers run
+  // before `this.raw` exists.
+  private readonly _getTranscriptState: Database.Statement;
+  private readonly _saveTranscriptState: Database.Statement;
+  private readonly _replaceUsageDay: Database.Statement;
 
   constructor(file: string) {
     this.raw = new Database(file);
     this.raw.pragma("journal_mode = WAL");
     this.raw.exec(SCHEMA);
     const version = this.getMeta("schema_version");
-    if (version === null) this.setMeta("schema_version", "1");
+    if (version === null) {
+      this.setMeta("schema_version", SCHEMA_VERSION);
+    } else if (version !== SCHEMA_VERSION) {
+      // No migration runner by design; flag the mismatch so it is not silent.
+      this.warnings.push(
+        `schema_version mismatch: db has "${version}", code expects "${SCHEMA_VERSION}" — delete data/hub.db to rebuild`,
+      );
+    }
+    this._getTranscriptState = this.raw.prepare("SELECT * FROM transcript_state WHERE key = ?");
+    this._saveTranscriptState = this.raw.prepare(
+      `INSERT INTO transcript_state (key, file_path, offset, ino, birthtime_ms, state_json)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET file_path = excluded.file_path, offset = excluded.offset,
+         ino = excluded.ino, birthtime_ms = excluded.birthtime_ms, state_json = excluded.state_json`,
+    );
+    this._replaceUsageDay = this.raw.prepare(
+      `INSERT INTO usage_daily (session_key, day, input, output, cache_write, cache_read)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(session_key, day) DO UPDATE SET input = excluded.input, output = excluded.output,
+         cache_write = excluded.cache_write, cache_read = excluded.cache_read`,
+    );
   }
 
   close(): void {
     this.raw.close();
+  }
+
+  /** Run `fn` inside a single synchronous SQLite transaction. better-sqlite3
+   *  transactions are synchronous and commit/rollback atomically, so callers can
+   *  make a multi-statement write (e.g. save offset + mirror all usage_daily
+   *  rows) crash-safe as one unit. */
+  transaction<T>(fn: () => T): T {
+    return this.raw.transaction(fn)();
   }
 
   // --- meta ---
@@ -148,11 +192,26 @@ export class HubDb {
       )
       .run(p.id, p.name, p.color, p.sortOrder, JSON.stringify(p.cwdGlobs), JSON.stringify(p.titleKeywords), p.createdAt);
   }
+  private getProjectRaw(id: string): ProjectRow | null {
+    const r = this.raw.prepare("SELECT * FROM projects WHERE id = ?").get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!r) return null;
+    return {
+      id: r.id as string,
+      name: r.name as string,
+      color: r.color as string,
+      sortOrder: r.sort_order as number,
+      cwdGlobs: parseJsonArray(r.cwd_globs as string),
+      titleKeywords: parseJsonArray(r.title_keywords as string),
+      createdAt: r.created_at as number,
+    };
+  }
   updateProject(
     id: string,
     patch: Partial<Pick<ProjectRow, "name" | "color" | "sortOrder" | "cwdGlobs" | "titleKeywords">>,
   ): boolean {
-    const existing = this.listProjects().find((p) => p.id === id);
+    const existing = this.getProjectRaw(id);
     if (!existing) return false;
     const merged = { ...existing, ...patch };
     this.raw
@@ -195,9 +254,7 @@ export class HubDb {
 
   // --- transcript parse state ---
   getTranscriptState(key: string): TranscriptStateRow | null {
-    const r = this.raw.prepare("SELECT * FROM transcript_state WHERE key = ?").get(key) as
-      | Record<string, unknown>
-      | undefined;
+    const r = this._getTranscriptState.get(key) as Record<string, unknown> | undefined;
     return r ? this.stateRow(r) : null;
   }
   listTranscriptStates(): TranscriptStateRow[] {
@@ -215,14 +272,14 @@ export class HubDb {
     };
   }
   saveTranscriptState(row: TranscriptStateRow): void {
-    this.raw
-      .prepare(
-        `INSERT INTO transcript_state (key, file_path, offset, ino, birthtime_ms, state_json)
-         VALUES (@key, @filePath, @offset, @ino, @birthtimeMs, @stateJson)
-         ON CONFLICT(key) DO UPDATE SET file_path = excluded.file_path, offset = excluded.offset,
-           ino = excluded.ino, birthtime_ms = excluded.birthtime_ms, state_json = excluded.state_json`,
-      )
-      .run(row);
+    this._saveTranscriptState.run(
+      row.key,
+      row.filePath,
+      row.offset,
+      row.ino,
+      row.birthtimeMs,
+      row.stateJson,
+    );
   }
   deleteTranscriptState(key: string): void {
     this.raw.prepare("DELETE FROM transcript_state WHERE key = ?").run(key);
@@ -230,14 +287,7 @@ export class HubDb {
 
   // --- usage rollups ---
   replaceUsageDay(sessionKey: string, day: string, t: TokenTotals): void {
-    this.raw
-      .prepare(
-        `INSERT INTO usage_daily (session_key, day, input, output, cache_write, cache_read)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(session_key, day) DO UPDATE SET input = excluded.input, output = excluded.output,
-           cache_write = excluded.cache_write, cache_read = excluded.cache_read`,
-      )
-      .run(sessionKey, day, t.input, t.output, t.cacheWrite, t.cacheRead);
+    this._replaceUsageDay.run(sessionKey, day, t.input, t.output, t.cacheWrite, t.cacheRead);
   }
   deleteUsageForSession(sessionKey: string): void {
     this.raw.prepare("DELETE FROM usage_daily WHERE session_key = ?").run(sessionKey);
@@ -284,12 +334,12 @@ export class HubDb {
       .run(now, sessionKey, marker);
   }
   dismissAttention(sessionKey: string, marker: string, now: number): void {
+    // UPDATE-only: a dismiss of a (session, marker) pair that was never seen is
+    // a no-op, not a new "ghost" row whose first_seen == dismissed_at. In normal
+    // flow computeAttention has already inserted the row via upsertAttentionFirstSeen.
     this.raw
-      .prepare(
-        `INSERT INTO attention (session_key, marker, first_seen, dismissed_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT(session_key, marker) DO UPDATE SET dismissed_at = excluded.dismissed_at`,
-      )
-      .run(sessionKey, marker, now, now);
+      .prepare("UPDATE attention SET dismissed_at = ? WHERE session_key = ? AND marker = ?")
+      .run(now, sessionKey, marker);
   }
 }
 

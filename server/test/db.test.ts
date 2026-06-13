@@ -90,6 +90,18 @@ describe("openDb", () => {
     expect(db.listUsageRows()).toHaveLength(1);
   });
 
+  it("REPLACES (not INSERT OR IGNORE) a usage day when the parser reruns it", () => {
+    // A parser rerun of the same day (e.g. after a midnight straddle) must
+    // overwrite the prior contribution with the NEW value. INSERT OR IGNORE
+    // would keep the stale 10 and silently under/over-report downstream.
+    const db = openDb(tmp());
+    db.replaceUsageDay("cli-a", "2026-06-12", { input: 10, output: 5, cacheWrite: 1, cacheRead: 100 });
+    db.replaceUsageDay("cli-a", "2026-06-12", { input: 99, output: 0, cacheWrite: 0, cacheRead: 0 });
+    const row = db.listUsageRows().find((r) => r.sessionKey === "cli-a" && r.day === "2026-06-12")!;
+    expect(row.tokens).toEqual({ input: 99, output: 0, cacheWrite: 0, cacheRead: 0 }); // new value, not 10
+    expect(db.listUsageRows()).toHaveLength(1); // still one row, not a second
+  });
+
   it("tracks attention rows through notify and dismiss", () => {
     const db = openDb(tmp());
     expect(db.getAttention("s1", "m1")).toBeNull();
@@ -103,5 +115,45 @@ describe("openDb", () => {
     row = db.getAttention("s1", "m1")!;
     expect(row.notifiedAt).toBe(1500);
     expect(row.dismissedAt).toBe(1800);
+  });
+
+  it("dismissAttention is a no-op on an unseen pair (no ghost row)", () => {
+    // A dismiss for a (session, marker) that was never seen must NOT create a
+    // row whose first_seen == dismissed_at — that is semantically meaningless.
+    const db = openDb(tmp());
+    db.dismissAttention("ghost", "m1", 1800);
+    expect(db.getAttention("ghost", "m1")).toBeNull();
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM attention").get()).toEqual({ n: 0 });
+  });
+
+  it("transaction commits all writes atomically and rolls back on throw", () => {
+    const db = openDb(tmp());
+    // Commit path: both rows land.
+    db.transaction(() => {
+      db.replaceUsageDay("tx", "2026-06-12", { input: 1, output: 0, cacheWrite: 0, cacheRead: 0 });
+      db.replaceUsageDay("tx", "2026-06-13", { input: 2, output: 0, cacheWrite: 0, cacheRead: 0 });
+    });
+    expect(db.listUsageRows().filter((r) => r.sessionKey === "tx")).toHaveLength(2);
+
+    // Rollback path: a throw mid-transaction undoes the partial write, so
+    // usage_daily can never diverge from the offset it was derived from.
+    expect(() =>
+      db.transaction(() => {
+        db.replaceUsageDay("tx", "2026-06-14", { input: 3, output: 0, cacheWrite: 0, cacheRead: 0 });
+        throw new Error("crash mid-persist");
+      }),
+    ).toThrow("crash mid-persist");
+    expect(db.listUsageRows().some((r) => r.sessionKey === "tx" && r.day === "2026-06-14")).toBe(false);
+  });
+
+  it("warns when an existing db has a different schema_version", () => {
+    const dir = tmp();
+    const db = openDb(dir);
+    expect(db.warnings).toEqual([]); // fresh db: version set, no warning
+    db.setMeta("schema_version", "999"); // simulate a stale/forward DB on disk
+    db.close();
+    const reopened = openDb(dir);
+    expect(reopened.warnings.some((w) => w.includes("schema_version mismatch"))).toBe(true);
+    reopened.close();
   });
 });

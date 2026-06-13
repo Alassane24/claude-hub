@@ -183,21 +183,27 @@ export class SessionIndex {
     this.db?.deleteUsageForSession(key);
   }
 
-  /** Persist committed offset + parse state + per-day usage for one entry. */
+  /** Persist committed offset + parse state + per-day usage for one entry.
+   *  The offset (inside stateJson) and the mirrored usage_daily rows commit as a
+   *  single transaction so a crash mid-write can never leave usage_daily
+   *  diverged from the offset it was derived from. */
   private persistEntry(key: string, entry: TranscriptEntry): void {
     if (!this.db) return;
+    const db = this.db;
     const committed = entry.offset - entry.pending.length;
-    this.db.saveTranscriptState({
-      key,
-      filePath: entry.filePath,
-      offset: committed,
-      ino: entry.ino.toString(),
-      birthtimeMs: entry.birthtimeMs,
-      stateJson: JSON.stringify(entry.state),
+    db.transaction(() => {
+      db.saveTranscriptState({
+        key,
+        filePath: entry.filePath,
+        offset: committed,
+        ino: entry.ino.toString(),
+        birthtimeMs: entry.birthtimeMs,
+        stateJson: JSON.stringify(entry.state),
+      });
+      for (const [day, tok] of Object.entries(entry.state.dayTokens)) {
+        db.replaceUsageDay(key, day, tok);
+      }
     });
-    for (const [day, tok] of Object.entries(entry.state.dayTokens)) {
-      this.db.replaceUsageDay(key, day, tok);
-    }
   }
 
   private readTranscript(filePath: string): void {
